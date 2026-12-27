@@ -1,0 +1,30 @@
+From 327bbe82781644ad49bd991a4147c3c370c3c3a2 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Sat, 26 Dec 2026 17:08:01 +0100
+Subject: [PATCH] Direct3D 12: a color halfway between two 8-bit values becomes
+ the lower one
+
+Metal rounds (n + 0.5) / 255 to the even neighbour on Apple's GPUs. Direct3D 11's path already subtracts 1 / 127500 from what a
+pixel shader writes to an 8-bit target (pop_output_reg_fix_unorm); Direct3D 12 left it out. The Witcher 3's SpeedTree
+shaders write their material's number n as (n + 0.5) / 255 into the alpha of the G-buffer's third target, and its lighting took
+n + 1 for another material: plants were nearly black.
+---
+ src/d3d12/d3d12_pipeline_graphics.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 36bf7b9..910166e 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1909,6 +1909,11 @@ public:
+       auto outputs = PixelShaderOutputFormats(ref_ps.PixelShader, {formats.data(), pDesc->NumRenderTargets},
+                                              dual_source_blending);
+       std::copy(outputs.begin(), outputs.end(), data_ps.pixel_formats);
++      // a color halfway between two values of an 8-bit target becomes the lower one, as Direct3D 11's does here. Metal
++      // takes the even one, and Direct3D allows either (D3D11.3 3.2.3.6), but The Witcher 3 needs the lower: its plants
++      // write the number n of their material as (n + 0.5) / 255, and with n + 1 they were lit as another material
++      for (unsigned i = 0; i < pDesc->NumRenderTargets; i++)
++        data_ps.unorm_output_reg_mask |= uint32_t(IsUnorm8RenderTargetFormat(formats[i])) << i;
+ 
+       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+       SM50_SHADER_ROOT_CONSTANTS_DATA root_constants{};

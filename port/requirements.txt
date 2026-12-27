@@ -1,0 +1,9 @@
+# For the translator (Recomp-Framework). pip takes only these files, by their SHA-256: port/create.py, or by hand (port/README.md)
+capstone==5.0.9 \
+    --hash=sha256:fc269c5082e17d7f9f265cd6980e2fdc6ab572df913951d76db0357e06b8001d
+# for Python 3.9 (Xcode's), 3.10, 3.11, and 3.12 or newer
+lief==1.0.0 \
+    --hash=sha256:a4d1c2e764ab609fbc81d140b4949039dc728e83e060a68437b3eb0350121a29 \
+    --hash=sha256:cd211a2f11afba7330bc7a51e494a658e8695711912ea00e54efad5cf1cf5afe \
+    --hash=sha256:e9037bda164285b2a59ee3910dfb70e775b2e3ba793edc565725e0bf926b09e9 \
+    --hash=sha256:92bf3b06c19a1ebd9e7978de47cc61040752ec452f7906bc3aac8d57abb23a8b

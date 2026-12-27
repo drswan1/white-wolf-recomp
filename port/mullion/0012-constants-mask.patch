@@ -1,0 +1,89 @@
+From f9022c6a2f0a27ec33d671291fac705db9120e3c Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Sat, 26 Dec 2026 23:22:11 +0100
+Subject: [PATCH] Constants past the end of their buffer: a mask instead of
+ another address
+
+Rows past the end of a constant buffer read 0. The check chose between the
+row's address and a row of zeros in the shader's own memory. Apple's
+compiler (macOS 27.3, M5) can't compute that once for all threads, so each
+thread loaded such constants and computed with them. Now such a row reads
+the buffer's first row, and a mask makes it 0.
+
+A frame of The Witcher 3 takes about 2 ms less on an M5 (day, 1920x1080,
+"Ultra").
+---
+ src/airconv/airconv_public.h           |  2 +-
+ src/airconv/dxil_converter.cpp         |  2 +-
+ src/airconv/nt/dxbc_converter_base.cpp | 23 +++++++++++++++--------
+ 3 files changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 7a40d94..34e685a 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -8,7 +8,7 @@
+ 
+ // Mullion's number is 199. behind it ours have two digits of their own, so that a later Mullion with the number 200
+ // doesn't take our shaders in a cache for its own
+-#define AIRCONV_VERSION 19901
++#define AIRCONV_VERSION 19902
+ 
+ #ifdef __cplusplus
+ #include <string>
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+index d2fc3a6..980a012 100644
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -3439,7 +3439,7 @@ convert_dxil(
+     }
+     case CBufferLoad: {
+       // DXIL.rst CBufferLoad aligns the offset; DXR shader records can put root constants after one DWORD. past the
+-      // bound size it reads 0 (D3D11.3 7.5): from a row of zeros instead, as LoadConstantBuffer does
++      // bound size it reads 0 (D3D11.3 7.5), from a row of zeros instead. a masked value costs less (LoadConstantBuffer)
+       auto &buffer = *handles[a(1)].cbuffer;
+       auto offset = ir.CreateZExt(a(2), ir.getInt64Ty());
+       if (buffer.Fields) {
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index fab753e..5886e55 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -86,23 +86,30 @@ llvm::Value *
+ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Value *Row, int Component, mask_t Dwords) {
+   auto TyIntVec4 = air.getIntTy(4);
+   auto RowPointer = ir.CreateGEP(TyIntVec4, Buffer.Pointer, Row);
+-  // rows past the bound buffer's size read 0 (D3D11.3 7.5); root CBVs carry no size. such a row's address is a row of
+-  // zeros in the shader's own constant memory: Apple's compiler keeps a constant row's load a uniform load when only
+-  // its address is chosen, where choosing the value it loaded (or the row) made each load the threads' own, about 25
+-  // times the GPU time of a shader that reads hundreds of constant rows (tests/perf cbv_rows, dttdrv/mullion#32).
+-  // for ICB compute pipelines (SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS), GuardOutOfBoundsPass lowers the zero-row select
+-  // to a guarded load so Metal shader validation does not report an invalid read of the shader-global zero row.
++  // rows past the bound buffer's size read 0 (D3D11.3 7.5); root CBVs carry no size. such a row's load reads the
++  // buffer's first row, which a null view has too (GetNullBuffer), and a mask makes it 0. what a shader makes of
++  // constants alone Apple's compiler computes once for all threads, but only as far as it can follow: a select of the
++  // loaded value, or of the address (a row of zeros in the shader's own memory, as it was here), ends that, and then
++  // each thread loads the row and computes with it (macOS 27.3, M5: 54 loads a thread instead of none, 50 instead of 1
++  // and 123 instead of 104 in kernels of The Witcher 3, the last of which took 1.15 times as long). so the mask is
++  // arithmetic, for a constant row without an i1, of which InstCombine makes that select.
+   // MULLION_AIRCONV_SKIP=cbuffer-bounds leaves the check out, to measure what it costs (it is in the shader cache's key)
+   static const bool skip = [] {
+     auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+     return names && strstr(names, "cbuffer-bounds");
+   }();
++  llvm::Value *Mask = nullptr;
+   if (Buffer.Metadata && !skip) {
+-    auto InBounds = ir.CreateICmpULT(Row, ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy()));
+-    RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
++    auto Rows = ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy());
++    Mask = isa<llvm::ConstantInt>(Row) ? ir.CreateAShr(ir.CreateSub(Row, Rows), 31)
++                                       : ir.CreateSExt(ir.CreateICmpULT(Row, Rows), air.getIntTy());
++    RowPointer = ir.CreateGEP(TyIntVec4, Buffer.Pointer, ir.CreateAnd(Row, Mask));
+   }
+   auto Load = [&](unsigned Dword) -> llvm::Value * {
+     auto Pointer = ir.CreateGEP(TyIntVec4, RowPointer, {ir.getInt32(0), ir.getInt32(Buffer.Fields ? Dword & ~1u : Dword)});
++    // root constants have fields and no size, so never a mask
++    if (Mask)
++      return ir.CreateAnd(ir.CreateLoad(air.getIntTy(), Pointer), Mask);
+     if (!Buffer.Fields)
+       return ir.CreateLoad(air.getIntTy(), Pointer);
+     // a root constant is half of a 64-bit field of the root signature, which the shader declares as one (ulong): read

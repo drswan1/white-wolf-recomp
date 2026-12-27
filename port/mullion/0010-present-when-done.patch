@@ -1,0 +1,63 @@
+From 60e0918e39ee87c91902cf865134e9700a37cd69 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Sun, 27 Dec 2026 16:44:00 +0100
+Subject: [PATCH] Without display sync, present a drawable when the GPU is done
+ with it
+
+A drawable that is presented replaces the one before, even if that one is finished and the display hasn't taken it yet, and
+the new one isn't finished. With Metal 4 each drawable was presented right after its commit. Where the next frame followed
+within 2 ms of the end of the one before, up to 15 % of the frames were never shown.
+
+With display sync drawables wait for each other, and none was lost. They are still presented at once, which saves 3 ms.
+---
+ src/winemetal/unix/winemetal_unix.c | 29 ++++++++++++++++++++++++++---
+ 1 file changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 113e012..66e4765 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -69,6 +69,19 @@ init_encoder_errors(void) {
+   encoder_errors = getenv("MULLION_D3D12_GPU_ERRORS") || getenv("DXMT_D3D12_GPU_ERRORS");
+ }
+ 
++// calls the blocks one after the other on a thread of its own
++static MTLSharedEventListener *
++present_listener(void) {
++  static MTLSharedEventListener *listener;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    dispatch_queue_attr_t urgent =
++        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
++    listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_queue_create("mullion-present", urgent)];
++  });
++  return listener;
++}
++
+ static NTSTATUS
+ _MTLCopyAllDevices(void *obj) {
+   struct unixcall_generic_obj_ret *params = obj;
+@@ -6606,10 +6619,20 @@ _MTL4CommandBuffer_commit(void *obj) {
+     if (state->drawable)
+       [state->queue waitForDrawable:state->drawable];
+     [state->queue commit:&state->buffer count:1 options:options];
+-    [state->queue signalEvent:state->event value:state->value];
+-    if (state->drawable) {
++    if (state->drawable)
+       [state->queue signalDrawable:state->drawable];
+-      state->after > 0 ? [state->drawable presentAfterMinimumDuration:state->after] : [state->drawable present];
++    [state->queue signalEvent:state->event value:state->value];
++    if (state->drawable && state->after > 0) {
++      [state->drawable presentAfterMinimumDuration:state->after];
++    } else if (state->drawable) {
++      // without display sync, a drawable takes the place of the one before as soon as it is presented, though the GPU
++      // still draws it. the one before is then never shown if the display hasn't taken it yet. so present it when done
++      id<MTLDrawable> drawable = state->drawable;
++      [state->event notifyListener:present_listener()
++                           atValue:state->value
++                             block:^(id<MTLSharedEvent> event, uint64_t value) {
++                               [drawable present];
++                             }];
+     }
+     [options release];
+   }

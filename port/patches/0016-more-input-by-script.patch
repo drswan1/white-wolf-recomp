@@ -1,0 +1,150 @@
+From e540fb09f26a68dc3a2b42b7cc14570c93a0d70c Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 19:49:10 +0100
+Subject: [PATCH] RT_INPUT_SCRIPT: a controller, and a visit to another program
+
+---
+ win64/runtime/cocoa.c   | 14 ++++++++++++++
+ win64/runtime/cocoa.h   |  2 ++
+ win64/runtime/gamepad.m | 38 ++++++++++++++++++++++++++++++++++++++
+ win64/runtime/window.c  | 21 ++++++++++++++++++++-
+ 4 files changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/win64/runtime/cocoa.c b/win64/runtime/cocoa.c
+index a1153a4..cd9ec8e 100644
+--- a/win64/runtime/cocoa.c
++++ b/win64/runtime/cocoa.c
+@@ -616,6 +616,20 @@ void cocoa_quit_by_script(void) {
+     host_app_quit();
+ }
+ 
++static void leave_work(void *window) {   // main thread
++    on_focus(window, 0);
++    app_activated(0);
++}
++
++static void return_work(void *window) {   // main thread
++    app_activated(1);
++    on_focus(window, 1);
++}
++
++void cocoa_activate_by_script(void *window, int active) {
++    host_run_on_ui_thread(active ? return_work : leave_work, window);
++}
++
+ void cocoa_mouse_delta(int *dx, int *dy) {
+     *dx = atomic_exchange(&mouse_dx, 0);
+     *dy = atomic_exchange(&mouse_dy, 0);
+diff --git a/win64/runtime/cocoa.h b/win64/runtime/cocoa.h
+index 3affc15..29bda8e 100644
+--- a/win64/runtime/cocoa.h
++++ b/win64/runtime/cocoa.h
+@@ -38,6 +38,8 @@ void cocoa_cursor_set(void *cursor, int blank);   // NULL = system arrow; blank
+ void cocoa_mouse_delta(int *dx, int *dy);   // raw motion accumulated since the last call, pixels
+ // RT_INPUT_SCRIPT: the user's Quit
+ void cocoa_quit_by_script(void);
++// RT_INPUT_SCRIPT: the player goes to another program (active: 0), or comes back
++void cocoa_activate_by_script(void *w, int active);
+ // RT_INPUT_SCRIPT: motion in pixels (button -1) or a button (0 left, 1 right, 2 middle), as if the window had reported it
+ void cocoa_mouse_by_script(void *w, int dx, int dy, int button, int down);
+ 
+diff --git a/win64/runtime/gamepad.m b/win64/runtime/gamepad.m
+index a4c915f..b79bf62 100644
+--- a/win64/runtime/gamepad.m
++++ b/win64/runtime/gamepad.m
+@@ -179,6 +179,44 @@ int gamepad_state(int user, uint8_t out[16], int guide) {
+     return 1;
+ }
+ 
++// RT_INPUT_SCRIPT: presses a button (x = 1), lets it go (0), or moves a stick, of a controller that isn't there until the
++// script uses it. macOS has such controllers for programs to move, and it is read like a real one. 0: has no such part.
++int gamepad_by_script(const char *part, float x, float y) {
++    static GCController *controller;
++    if (!controller) {
++        controller = [GCController controllerWithExtendedGamepad];
++        controller_connected(controller);
++    }
++    GCExtendedGamepad *pad = controller.extendedGamepad;
++    const struct {
++        const char *name;
++        GCControllerButtonInput *button;
++    } buttons[] = {
++        { "a", pad.buttonA },        { "b", pad.buttonB },        { "x", pad.buttonX },
++        { "y", pad.buttonY },        { "lb", pad.leftShoulder },  { "rb", pad.rightShoulder },
++        { "lt", pad.leftTrigger },   { "rt", pad.rightTrigger },  { "ls", pad.leftThumbstickButton },
++        { "start", pad.buttonMenu }, { "back", pad.buttonOptions }, { "rs", pad.rightThumbstickButton },
++    };
++    for (size_t i = 0; i < sizeof buttons / sizeof *buttons; i++)
++        if (!strcmp(part, buttons[i].name)) {
++            [buttons[i].button setValue:x];
++            return 1;
++        }
++    static const struct {
++        const char *name;
++        float x;
++        float y;
++    } directions[] = { { "up", 0, 1 }, { "down", 0, -1 }, { "left", -1, 0 }, { "right", 1, 0 } };
++    for (size_t i = 0; i < sizeof directions / sizeof *directions; i++)
++        if (!strcmp(part, directions[i].name)) {
++            [pad.dpad setValueForXAxis:x * directions[i].x yAxis:x * directions[i].y];
++            return 1;
++        }
++    GCControllerDirectionPad *stick = !strcmp(part, "lstick") ? pad.leftThumbstick : !strcmp(part, "rstick") ? pad.rightThumbstick : nil;
++    [stick setValueForXAxis:x yAxis:y];
++    return stick != nil;
++}
++
+ int gamepad_connected(int user) {
+     pthread_once(&start_once, start_watching);
+     if (change_pending && rt_last_surface_hwnd)
+diff --git a/win64/runtime/window.c b/win64/runtime/window.c
+index 1a30117..58e626e 100644
+--- a/win64/runtime/window.c
++++ b/win64/runtime/window.c
+@@ -2842,12 +2842,15 @@ void I_user32_dll_CallNextHookEx(CPU *c) {
+ // Items: esc enter up down left right tab space backspace, a mac key code number, or shot=/path.ppm.
+ // "space+1500" holds the key for 1500 ms (60 ms without a number).
+ // "mouse=300/-20+400" moves the mouse 300 of the Mac's points right and 20 up within 400 ms; "click" and "rightclick" are
+-// its buttons. "quit" is Command-Q, or Quit in the Dock.
++// its buttons. "quit" is Command-Q, or Quit in the Dock. "away+3000": 3 seconds in another program, as with Command-Tab.
++// "pad=a+500" presses a controller's button (gamepad.m has the names), "pad=lstick/-50/100+2000" moves a stick (percent of
++// the way to the right, and up). The controller connects when the script uses it for the first time.
+ // Keys go to the window the game renders into, like real key presses (window messages + DirectInput).
+ #include <pthread.h>
+ #include <unistd.h>
+ extern uint64_t rt_last_surface_hwnd;
+ void rt_request_screenshot(const char *path);
++int gamepad_by_script(const char *part, float x, float y);
+ static void *input_script(void *arg) {
+     char *script = strdup((const char *)arg);
+     char *save_ptr = NULL;
+@@ -2879,6 +2882,15 @@ static void *input_script(void *arg) {
+             *plus = 0;
+             held_ms = atoi(plus + 1);
+         }
++        char part[16];
++        int right = 100;
++        int up = 0;
++        if (sscanf(what, "pad=%15[a-z]/%d/%d", part, &right, &up) >= 1 && gamepad_by_script(part, right / 100.0f, up / 100.0f)) {
++            rt_log("[input] %s\n", what);
++            usleep((useconds_t)held_ms * 1000);
++            gamepad_by_script(part, 0, 0);
++            continue;
++        }
+         int mac = -1;
+         for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+             if (!strcmp(what, names[i].name))
+@@ -2890,6 +2902,13 @@ static void *input_script(void *arg) {
+         int dx;
+         int dy;
+         int button = !strcmp(what, "click") ? 0 : !strcmp(what, "rightclick") ? 1 : -1;
++        if (win && !strcmp(what, "away")) {
++            rt_log("[input] away\n");
++            cocoa_activate_by_script(win->ns, 0);
++            usleep((useconds_t)held_ms * 1000);
++            cocoa_activate_by_script(win->ns, 1);
++            continue;
++        }
+         if (win && button >= 0) {
+             rt_log("[input] %s\n", what);
+             cocoa_mouse_by_script(win->ns, 0, 0, button, 1);

@@ -1,0 +1,180 @@
+From 249040946347402fd7d3a71d890dfbf821233a96 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 14:39:23 +0100
+Subject: [PATCH] Dates and times as text: GetDateFormatEx, GetTimeFormatEx and
+ their older forms
+
+They always failed, "the callers fall back to their own formatting". The Witcher 3 doesn't check: its list of saves showed
+the uninitialised buffer. macOS now writes the text, in the language asked for, in the usual styles or in the caller's format.
+---
+ win64/runtime/win32_more.c | 141 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 136 insertions(+), 5 deletions(-)
+
+diff --git a/win64/runtime/win32_more.c b/win64/runtime/win32_more.c
+index e75957a..3213305 100644
+--- a/win64/runtime/win32_more.c
++++ b/win64/runtime/win32_more.c
+@@ -1,5 +1,6 @@
+ // Win32 and C runtime functions first needed by SILENT HILL 2: time, locale names, process and system queries, NUMA,
+ // one-time initialization, consoles, and the small CRT entries the engine's startup touches.
++#include <CoreFoundation/CoreFoundation.h>
+ #include "rt.h"
+ #include "handles.h"
+ #include "game.h"
+@@ -182,7 +183,7 @@ void I_kernel32_dll_GetGeoInfoW(CPU *c) {
+     uint32_t length = put_text(A2, (uint32_t)A3, country_code, 1);
+     RET(A2 && length >= (uint32_t)A3 ? 0 : length + 1);
+ }
+-// Get{Number,Currency,Date,Time}FormatEx: no formatting tables; the callers fall back to their own formatting
++// Get{Number,Currency}FormatEx: no formatting tables; the callers fall back to their own formatting
+ void I_kernel32_dll_GetNumberFormatEx(CPU *c) {
+     set_last_error(ERROR_INVALID_PARAMETER);
+     RET(0);
+@@ -191,13 +192,143 @@ void I_kernel32_dll_GetCurrencyFormatEx(CPU *c) {
+     set_last_error(ERROR_INVALID_PARAMETER);
+     RET(0);
+ }
++
++// ---------------- dates and times as text, in any language that macOS knows ----------------
++#define DATE_LONGDATE 2
++#define TIME_NOSECONDS 2
++#define MAX_LOCALE_NAME 85
++#define NARROW_NO_BREAK_SPACE 0x202F
++#define LEFT_TO_RIGHT_MARK 0x200E
++#define RIGHT_TO_LEFT_MARK 0x200F
++
++// A format in Windows's notation, in Unicode's: they differ in the names of the days, the era, and AM and PM, and other
++// letters stand for themselves
++static CFStringRef unicode_format(uint64_t format) {
++    CFMutableStringRef result = CFStringCreateMutable(NULL, 0);
++    int quoted = 0;
++    for (UniChar letter; (letter = rd16(format)) != 0;) {
++        int count = 1;
++        while (letter != '\'' && rd16(format + 2 * count) == letter)
++            count++;
++        format += 2 * count;
++        quoted ^= letter == '\'';
++        if (!quoted && letter == 'd' && count > 2) {
++            CFStringAppend(result, count == 3 ? CFSTR("EEE") : CFSTR("EEEE"));
++        } else if (!quoted && letter == 't') {
++            CFStringAppend(result, CFSTR("a"));
++        } else {
++            int literal = !quoted && letter < 128 && isalpha(letter) && !strchr("dMyghHms", letter);
++            if (!quoted && letter == 'g')
++                letter = 'G';
++            if (literal)
++                CFStringAppend(result, CFSTR("'"));
++            for (int i = 0; i < count; i++)
++                CFStringAppendCharacters(result, &letter, 1);
++            if (literal)
++                CFStringAppend(result, CFSTR("'"));
++        }
++    }
++    return result;
++}
++
++// What both functions do, for a moment in seconds since 1970: a style of macOS's or the caller's format, or the ones that
++// Windows has for no language in particular ("")
++static uint32_t moment_as_text(uint64_t locale_name, time_t moment, CFDateFormatterStyle date, CFDateFormatterStyle time, uint64_t format,
++                               uint64_t buffer, uint32_t capacity) {
++    CFIndex name_length = 0;
++    while (locale_name && name_length < MAX_LOCALE_NAME && rd16(locale_name + 2 * name_length))
++        name_length++;
++    int invariant = locale_name && !name_length;
++    CFStringRef name = !name_length ? CFSTR(USER_LOCALE_NAME) : CFStringCreateWithCharacters(NULL, PTR(locale_name), name_length);
++    CFLocaleRef locale = CFLocaleCreate(NULL, name);
++    CFDateFormatterRef formatter = CFDateFormatterCreate(NULL, locale, date, time);
++    CFTimeZoneRef greenwich = CFTimeZoneCreateWithTimeIntervalFromGMT(NULL, 0);
++    CFDateFormatterSetProperty(formatter, kCFDateFormatterTimeZone, greenwich);
++    CFStringRef own_format = NULL;
++    if (format) {
++        own_format = unicode_format(format);
++    } else if (invariant) {
++        own_format = CFRetain(date == kCFDateFormatterFullStyle ? CFSTR("EEEE, dd MMMM yyyy") : date ? CFSTR("MM/dd/yyyy") : CFSTR("HH:mm:ss"));
++    } else if (date == kCFDateFormatterShortStyle) {   // Windows writes all four digits of the year, macOS only two in many languages
++        CFStringRef usual = CFDateFormatterGetFormat(formatter);
++        if (CFStringFind(usual, CFSTR("yyyy"), 0).location == kCFNotFound) {
++            own_format = CFStringCreateMutableCopy(NULL, 0, usual);
++            CFStringFindAndReplace((CFMutableStringRef)own_format, CFSTR("yy"), CFSTR("yyyy"), CFRangeMake(0, CFStringGetLength(usual)), 0);
++        }
++    }
++    if (own_format)
++        CFDateFormatterSetFormat(formatter, own_format);
++    CFStringRef text = CFDateFormatterCreateStringWithAbsoluteTime(NULL, formatter, (double)moment - kCFAbsoluteTimeIntervalSince1970);
++    uint32_t length = 0;
++    int fits = 1;
++    for (CFIndex i = 0, count = CFStringGetLength(text); i <= count; i++) {
++        UniChar letter = i < count ? CFStringGetCharacterAtIndex(text, i) : 0;
++        if (letter == LEFT_TO_RIGHT_MARK || letter == RIGHT_TO_LEFT_MARK)
++            continue;   // invisible, and not in Windows's text
++        if (capacity && length < capacity)
++            wr16(buffer + 2 * length, letter == NARROW_NO_BREAK_SPACE ? ' ' : letter);
++        fits = !capacity || length < capacity;
++        length++;
++    }
++    CFRelease(text);
++    if (own_format)
++        CFRelease(own_format);
++    CFRelease(greenwich);
++    CFRelease(formatter);
++    CFRelease(locale);
++    CFRelease(name);
++    if (!fits)
++        set_last_error(ERROR_INSUFFICIENT_BUFFER);
++    return fits ? length : 0;
++}
++
++// a SYSTEMTIME, or now without one. 0: there is no such day or time
++static int read_moment(uint64_t system_time, int with_date, struct tm *moment) {
++    if (!system_time) {
++        time_t now = time(NULL);
++        localtime_r(&now, moment);
++        return 1;
++    }
++    *moment = (struct tm){.tm_year = rd16(system_time) - 1900, .tm_mon = rd16(system_time + 2) - 1, .tm_mday = rd16(system_time + 6),
++                          .tm_hour = rd16(system_time + 8), .tm_min = rd16(system_time + 10), .tm_sec = rd16(system_time + 12)};
++    if (!with_date)
++        moment->tm_year = 100, moment->tm_mon = 0, moment->tm_mday = 1;
++    struct tm real = *moment;
++    timegm(&real);
++    return real.tm_mday == moment->tm_mday && real.tm_mon == moment->tm_mon && real.tm_sec == moment->tm_sec &&
++           real.tm_min == moment->tm_min && real.tm_hour == moment->tm_hour;
++}
++
++// GetDateFormatEx(locale, flags, SYSTEMTIME *, format, out, n, calendar), GetTimeFormatEx(locale, flags, SYSTEMTIME *, format, out, n).
++// Flags other than these two are ignored
+ void I_kernel32_dll_GetDateFormatEx(CPU *c) {
+-    set_last_error(ERROR_INVALID_PARAMETER);
+-    RET(0);
++    struct tm moment;
++    if (!read_moment(A2, 1, &moment)) {
++        set_last_error(ERROR_INVALID_PARAMETER);
++        RET(0);
++        return;
++    }
++    CFDateFormatterStyle style = A1 & DATE_LONGDATE ? kCFDateFormatterFullStyle : kCFDateFormatterShortStyle;
++    RET(moment_as_text(A0, timegm(&moment), style, kCFDateFormatterNoStyle, A3, AN(4), (uint32_t)AN(5)));
+ }
+ void I_kernel32_dll_GetTimeFormatEx(CPU *c) {
+-    set_last_error(ERROR_INVALID_PARAMETER);
+-    RET(0);
++    struct tm moment;
++    if (!read_moment(A2, 0, &moment)) {
++        set_last_error(ERROR_INVALID_PARAMETER);
++        RET(0);
++        return;
++    }
++    CFDateFormatterStyle style = A1 & TIME_NOSECONDS ? kCFDateFormatterShortStyle : kCFDateFormatterMediumStyle;
++    RET(moment_as_text(A0, timegm(&moment), kCFDateFormatterNoStyle, style, A3, AN(4), (uint32_t)AN(5)));
++}
++// the same with a number for the locale, which is always the user's here
++void I_kernel32_dll_GetDateFormatW(CPU *c) {
++    c->rcx = 0;
++    I_kernel32_dll_GetDateFormatEx(c);
++}
++void I_kernel32_dll_GetTimeFormatW(CPU *c) {
++    c->rcx = 0;
++    I_kernel32_dll_GetTimeFormatEx(c);
+ }
+ 
+ // ---------------- system and process queries ----------------

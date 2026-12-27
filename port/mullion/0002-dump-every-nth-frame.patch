@@ -1,0 +1,59 @@
+From 264fd6424ad1afaa8864886beca1e570c0e3200f Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 04:08:36 +0100
+Subject: [PATCH] MULLION_D3D12_DUMP_FRAMES: leave frames out between the ones
+ written
+
+---
+ docs/DEBUGGING.md                 |  2 +-
+ src/d3d12/d3d12_command_queue.cpp | 20 ++++++++++++--------
+ 2 files changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/docs/DEBUGGING.md b/docs/DEBUGGING.md
+index 9fc2a4e..4da8c2c 100644
+--- a/docs/DEBUGGING.md
++++ b/docs/DEBUGGING.md
+@@ -271,7 +271,7 @@ relationships, queue order, reuse and sizes that tell failure from success. A re
+ back, and a synchronization reduction keeps the dependency that fails, not a delay that happens to expose it.
+ 
+ `MULLION_D3D12_DUMP_FRAMES=<first>:<count>` writes the back buffers of a run's frames as raw `.frame` files under
+-`MULLION_LOG_PATH`, and [`tools/frames.py`](../tools/frames.py) finds regions that change for one frame and change
++`MULLION_LOG_PATH` (`<first>:<count>:<every>` leaves frames out between them), and [`tools/frames.py`](../tools/frames.py) finds regions that change for one frame and change
+ back in the next. It does not report corruption that persists, or changes that are small, so empty output does not
+ show that rendering was correct. Neither shows the commands that drew a frame.
+ 
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index d249588..9b087c4 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -3011,18 +3011,22 @@ public:
+   void
+   DumpFrame(ID3D12Resource *backbuffer, InflightCommandBuffer &inflight, uint64_t id, uint64_t number) {
+     static const auto range = [] {
+-      std::array<uint64_t, 2> range{};
++      std::array<uint64_t, 3> range{0, 0, 1};
+       auto begin = dump_frames.data(), end = begin + dump_frames.size();
+-      auto first = std::from_chars(begin, end, range[0]);
+-      if (first.ec == std::errc() && first.ptr != end && *first.ptr == ':') {
+-        auto count = std::from_chars(first.ptr + 1, end, range[1]);
+-        if (count.ec == std::errc() && count.ptr == end)
++      for (size_t i = 0; i < range.size(); i++) {
++        auto read = std::from_chars(begin, end, range[i]);
++        if (read.ec != std::errc())
++          break;
++        if (read.ptr == end && i && range[2])
+           return range;
++        if (read.ptr == end || *read.ptr != ':')
++          break;
++        begin = read.ptr + 1;
+       }
+-      ERR("D3D12 frame range invalid: expected first:count");
+-      return std::array<uint64_t, 2>{};
++      ERR("D3D12 frame range invalid: expected first:count or first:count:every");
++      return std::array<uint64_t, 3>{0, 0, 1};
+     }();
+-    if (number < range[0] || number - range[0] >= range[1])
++    if (number < range[0] || (number - range[0]) % range[2] || (number - range[0]) / range[2] >= range[1])
+       return;
+     static const auto directory = [] {
+       auto path = env::getEnvVar("MULLION_LOG_PATH");

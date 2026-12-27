@@ -1,0 +1,118 @@
+From c4dc1a9943cd6876599cdcc78deead34e5ba55c3 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 05:45:54 +0100
+Subject: [PATCH] RT_INPUT_SCRIPT can move the mouse and click
+
+"mouse=300/-20+400" and "click" go the way of the window's own mouse events; the Mac's pointer stays where it is.
+---
+ win64/runtime/cocoa.c  | 43 ++++++++++++++++++++++++++++++++++++++++++
+ win64/runtime/cocoa.h  |  2 ++
+ win64/runtime/window.c | 21 +++++++++++++++++++++
+ 3 files changed, 66 insertions(+)
+
+diff --git a/win64/runtime/cocoa.c b/win64/runtime/cocoa.c
+index 01dbe3f..9606e31 100644
+--- a/win64/runtime/cocoa.c
++++ b/win64/runtime/cocoa.c
+@@ -564,6 +564,49 @@ void cocoa_cursor_set(void *cursor, int blank) {
+     host_cursor_set(cursor, blank);
+ }
+ 
++typedef struct {
++    Window *window;
++    int dx;
++    int dy;
++    int button;
++    int down;
++} ScriptedMouse;
++
++// The Mac's own pointer stays where it is, so the position in the window is kept here. It starts in the middle.
++static void mouse_by_script_work(void *context) {   // main thread
++    static HostMouseState state;
++    static int started;
++    ScriptedMouse *mouse = context;
++    int x;
++    int y;
++    int width;
++    int height;
++    guest_client(mouse->window, &x, &y, &width, &height);
++    if (!started) {
++        started = 1;
++        state.x = width / 2;
++        state.y = height / 2;
++    }
++    state.drag = -1;
++    state.time_ns = host_uptime_ns();
++    if (mouse->button >= 0) {
++        uint32_t bit = 1u << mouse->button;
++        state.buttons = mouse->down ? state.buttons | bit : state.buttons & ~bit;
++        on_mouse_button(mouse->window, mouse->button, mouse->down, &state);
++        return;
++    }
++    state.x += mouse->dx;
++    state.y += mouse->dy;
++    state.x = state.x < 0 ? 0 : state.x >= width ? width - 1 : state.x;
++    state.y = state.y < 0 ? 0 : state.y >= height ? height - 1 : state.y;
++    on_mouse_moved(mouse->window, mouse->dx / pixels_per_point, mouse->dy / pixels_per_point, &state);
++}
++
++void cocoa_mouse_by_script(void *window, int dx, int dy, int button, int down) {
++    ScriptedMouse mouse = { .window = window, .dx = dx, .dy = dy, .button = button, .down = down };
++    host_run_on_ui_thread(mouse_by_script_work, &mouse);
++}
++
+ void cocoa_mouse_delta(int *dx, int *dy) {
+     *dx = atomic_exchange(&mouse_dx, 0);
+     *dy = atomic_exchange(&mouse_dy, 0);
+diff --git a/win64/runtime/cocoa.h b/win64/runtime/cocoa.h
+index 46cfc20..60beaa5 100644
+--- a/win64/runtime/cocoa.h
++++ b/win64/runtime/cocoa.h
+@@ -36,6 +36,8 @@ void *cocoa_cursor_new(const uint8_t *bgra, int w, int h, int hx, int hy);
+ void cocoa_cursor_free(void *cursor);
+ void cocoa_cursor_set(void *cursor, int blank);   // NULL = system arrow; blank = no cursor image
+ void cocoa_mouse_delta(int *dx, int *dy);   // raw motion accumulated since the last call, pixels
++// RT_INPUT_SCRIPT: motion in pixels (button -1) or a button (0 left, 1 right, 2 middle), as if the window had reported it
++void cocoa_mouse_by_script(void *w, int dx, int dy, int button, int down);
+ 
+ // implemented by window.c; called on the main thread while cocoa_pump runs
+ void win_from_cocoa(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam);
+diff --git a/win64/runtime/window.c b/win64/runtime/window.c
+index edd0568..d73a26f 100644
+--- a/win64/runtime/window.c
++++ b/win64/runtime/window.c
+@@ -2835,6 +2835,7 @@ void I_user32_dll_CallNextHookEx(CPU *c) {
+ // "ms:item,ms:item,...": after each delay (ms since the previous item) press a key or take a screenshot.
+ // Items: esc enter up down left right tab space backspace, a mac key code number, or shot=/path.ppm.
+ // "space+1500" holds the key for 1500 ms (60 ms without a number).
++// "mouse=300/-20+400" moves the mouse 300 pixels right and 20 up within 400 ms; "click" and "rightclick" are its buttons.
+ // Keys go to the window the game renders into, like real key presses (window messages + DirectInput).
+ #include <pthread.h>
+ #include <unistd.h>
+@@ -2873,6 +2874,26 @@ static void *input_script(void *arg) {
+         if (mac < 0 && *what >= '0' && *what <= '9')
+             mac = atoi(what);
+         uint64_t hwnd = rt_last_surface_hwnd;
++        Win *win = win_get(hwnd);
++        int dx;
++        int dy;
++        int button = !strcmp(what, "click") ? 0 : !strcmp(what, "rightclick") ? 1 : -1;
++        if (win && button >= 0) {
++            rt_log("[input] %s\n", what);
++            cocoa_mouse_by_script(win->ns, 0, 0, button, 1);
++            usleep((useconds_t)held_ms * 1000);
++            cocoa_mouse_by_script(win->ns, 0, 0, button, 0);
++            continue;
++        }
++        if (win && sscanf(what, "mouse=%d/%d", &dx, &dy) == 2) {
++            rt_log("[input] %s\n", what);
++            int steps = held_ms / 8 > 0 ? held_ms / 8 : 1;   // a mouse reports about every 8 ms
++            for (int i = 0; i < steps; i++) {
++                cocoa_mouse_by_script(win->ns, dx * (i + 1) / steps - dx * i / steps, dy * (i + 1) / steps - dy * i / steps, -1, 0);
++                usleep(8000);
++            }
++            continue;
++        }
+         if (mac < 0 || !hwnd) {
+             rt_log("[input] skipped %s\n", what);
+             continue;

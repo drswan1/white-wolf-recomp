@@ -1,0 +1,43 @@
+From 656f7598e43b057d6fc5e2099961530953d76d9a Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 04:36:38 +0100
+Subject: [PATCH] RT_INPUT_SCRIPT can hold a key: "space+1500" for 1500 ms
+
+---
+ win64/runtime/window.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/win64/runtime/window.c b/win64/runtime/window.c
+index f781ee4..edd0568 100644
+--- a/win64/runtime/window.c
++++ b/win64/runtime/window.c
+@@ -2834,6 +2834,7 @@ void I_user32_dll_CallNextHookEx(CPU *c) {
+ // ---------------- RT_INPUT_SCRIPT: scripted input for testing menus without a person ----------------
+ // "ms:item,ms:item,...": after each delay (ms since the previous item) press a key or take a screenshot.
+ // Items: esc enter up down left right tab space backspace, a mac key code number, or shot=/path.ppm.
++// "space+1500" holds the key for 1500 ms (60 ms without a number).
+ // Keys go to the window the game renders into, like real key presses (window messages + DirectInput).
+ #include <pthread.h>
+ #include <unistd.h>
+@@ -2859,6 +2860,12 @@ static void *input_script(void *arg) {
+             uint16_t mac;
+         } names[] = { { "esc", 0x35 },   { "enter", 0x24 }, { "up", 0x7E },    { "down", 0x7D },     { "left", 0x7B },
+                       { "right", 0x7C }, { "tab", 0x30 },   { "space", 0x31 }, { "backspace", 0x33 } };
++        int held_ms = 60;
++        char *plus = strchr(colon + 1, '+');
++        if (plus) {
++            *plus = 0;
++            held_ms = atoi(plus + 1);
++        }
+         int mac = -1;
+         for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+             if (!strcmp(what, names[i].name))
+@@ -2873,7 +2880,7 @@ static void *input_script(void *arg) {
+         rt_log("[input] %s\n", what);
+         uint16_t ch = mac == 0x24 ? '\r' : mac == 0x35 ? 27 : 0;
+         win_key_from_cocoa(hwnd, (uint16_t)mac, 1, 0, &ch, ch ? 1 : 0);
+-        usleep(60000);
++        usleep((useconds_t)held_ms * 1000);
+         win_key_from_cocoa(hwnd, (uint16_t)mac, 0, 0, NULL, 0);
+     }
+     free(script);

@@ -1,0 +1,30 @@
+From f4d532ff8fbcf22083c44b61c543ab1b6d453cf1 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 12:39:27 +0100
+Subject: [PATCH] rt_log: a line's time and text stay together
+
+With RT_LOGTIME the time and the text were two writes, so lines of several threads ran into each other.
+---
+ win64/runtime/rt.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/win64/runtime/rt.c b/win64/runtime/rt.c
+index 63931e2..70e5df3 100644
+--- a/win64/runtime/rt.c
++++ b/win64/runtime/rt.c
+@@ -32,12 +32,14 @@ void rt_log(const char *fmt, ...) {
+         timed = getenv("RT_LOGTIME") != NULL;
+         start_ns = host_uptime_ns();
+     }
++    va_list ap;
++    flockfile(stderr);   // the time and its text stay together when several threads write
+     if (timed)
+         fprintf(stderr, "%8.3f ", (host_uptime_ns() - start_ns) / 1e9);
+-    va_list ap;
+     va_start(ap, fmt);
+     vfprintf(stderr, fmt, ap);
+     va_end(ap);
++    funlockfile(stderr);
+     if (rt_log_copy) {
+         va_start(ap, fmt);
+         vfprintf(rt_log_copy, fmt, ap);

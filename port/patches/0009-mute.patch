@@ -1,0 +1,71 @@
+From d1ba853e581bb3bb139670fe86d7cf85c16478b1 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 05:21:38 +0100
+Subject: [PATCH] RT_AUDIO_MUTE plays silence, for tests with the real device
+
+---
+ host/macos/audio.c | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/host/macos/audio.c b/host/macos/audio.c
+index 2474b7a..9d8f176 100644
+--- a/host/macos/audio.c
++++ b/host/macos/audio.c
+@@ -31,6 +31,22 @@ struct HostAudioStream {
+     atomic_int running;
+ };
+ 
++// Asks for the next frames. RT_AUDIO_MUTE=1: and gives silence instead of them, for tests with the real device.
++static int muted(void) {
++    static atomic_int mute = -1;
++    if (mute < 0)
++        mute = getenv("RT_AUDIO_MUTE") != NULL;
++    return mute;
++}
++static void render(HostAudioStream *stream, float *const *channels, uint32_t frames) {
++    stream->render(stream->context, channels, frames);
++    if (!muted())
++        return;
++    memset(channels[0], 0, frames * (channels[1] ? 1 : 2) * sizeof(float));
++    if (channels[1])
++        memset(channels[1], 0, frames * sizeof(float));
++}
++
+ // RT_AUDIO_FILE=PATH writes the sound into PATH-1.wav (the next stream's into PATH-2.wav and so on: 16 bits, stereo) instead
+ // of playing it, at the speed at which a device would play it. For tests, which then need no device and make no noise.
+ #define FILE_FRAMES 480
+@@ -59,7 +75,7 @@ static void *file_main(void *argument) {
+         channels[0] = left, channels[1] = right;
+     uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     for (uint64_t block = 1; stream->running; block++) {
+-        stream->render(stream->context, channels, FILE_FRAMES);
++        render(stream, channels, FILE_FRAMES);
+         int16_t out[2 * FILE_FRAMES];
+         for (int i = 0; i < 2 * FILE_FRAMES; i++) {
+             float value = channels[1] ? channels[i & 1][i / 2] : samples[i];
+@@ -96,7 +112,7 @@ static OSStatus render_callback(void *reference, AudioUnitRenderActionFlags *fla
+     float *channels[2] = {buffers->mBuffers[0].mData, NULL};
+     if (stream->layout == HOST_AUDIO_PLANAR && buffers->mNumberBuffers > 1)
+         channels[1] = buffers->mBuffers[1].mData;
+-    stream->render(stream->context, channels, frames);
++    render(stream, channels, frames);
+     return noErr;
+ }
+ 
+@@ -205,6 +221,7 @@ HostAudioQueue *host_audio_queue_new(const HostPcmFormat *format, HostBufferPlay
+         free(host);
+         return NULL;
+     }
++    host_audio_queue_set_volume(host, 1);
+     return host;
+ }
+ 
+@@ -226,7 +243,7 @@ void host_audio_queue_stop(HostAudioQueue *queue) {
+ }
+ 
+ void host_audio_queue_set_volume(HostAudioQueue *queue, float gain) {
+-    AudioQueueSetParameter(queue->queue, kAudioQueueParam_Volume, gain);
++    AudioQueueSetParameter(queue->queue, kAudioQueueParam_Volume, muted() ? 0 : gain);
+ }
+ 
+ HostAudioBuffer *host_audio_buffer_new(HostAudioQueue *queue, uint32_t capacity) {

@@ -1,0 +1,253 @@
+From 109daf497f2ba6e2eca4172bce98416663bf0c93 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Sat, 26 Dec 2026 13:33:29 +0100
+Subject: [PATCH] HDR: a bright display no longer makes the whole frame darker
+
+The presenter multiplied every HDR frame by maximumExtendedDynamicRangeColorComponentValue /
+maximumPotentialExtendedDynamicRangeColorComponentValue. The first falls as the user makes
+the display brighter: on a MacBook Pro (16 at most) a frame got 0.2 of its light at 3.2, and
+0.075 at 1.2. A game was almost black, and its own HDR settings seemed to do nothing.
+
+A Metal layer shows 100 nits as the display's white (measured: PQ content without EDR
+metadata, 100 nits = 1.0, linear, no tone mapping), so nothing is to be scaled for that. Only
+what is brighter than the display can be at the moment needs to be darker. That is now done
+with the BT.2408 curve that was there for swap chains with HDR metadata, for every HDR frame:
+
+- up to the curve's knee a color stays the same, bit for bit
+- the content's peak is what GetDesc1 reports (100 nits times the display's most), or the
+  metadata's if that is more; the display's peak is 100 nits times what it can do now
+- black stays black: the curve had a floor of 1 nit
+- scRGB keeps its colors outside of BT.709
+---
+ src/mullion/mullion_command.metal         | 68 +++++++++--------------
+ src/mullion/mullion_command_constants.hpp |  2 +-
+ src/mullion/mullion_presenter.cpp         | 41 +++++---------
+ src/mullion/mullion_presenter.hpp         |  3 +-
+ 4 files changed, 44 insertions(+), 70 deletions(-)
+
+diff --git a/src/mullion/mullion_command.metal b/src/mullion/mullion_command.metal
+index 7fadab9..65eea01 100644
+--- a/src/mullion/mullion_command.metal
++++ b/src/mullion/mullion_command.metal
+@@ -457,16 +457,16 @@ float3 pq_to_linear(float3 norm) {
+   return 10000 * pow(abs(max(pow(norm, 1.0 / PQ_M2) -PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * pow(abs(norm), 1.0f / PQ_M2))), 1.0f / PQ_M1 );
+ }
+ 
+-// See BT.2408 Annex 5
+-float EETF(float E, float Lw, float Lb, float Lmax, float Lmin) {
+-  float pq_Lb = linear_to_pq(Lb);
+-  float pqdiff_LwLb = linear_to_pq(Lw) - pq_Lb;
+-  float min_lum = (linear_to_pq(Lmin) - pq_Lb) / pqdiff_LwLb;
+-  float max_lum = (linear_to_pq(Lmax) - pq_Lb) / pqdiff_LwLb;
+-  E = (E - pq_Lb) / pqdiff_LwLb;
++// See BT.2408 Annex 5, with black as 0: the PQ value E of content up to Lw nits on a display up to Lmax. below the
++// curve's knee it stays the same
++float EETF(float E, float Lw, float Lmax) {
++  if (Lmax >= Lw)
++    return E;
++  float pq_Lw = linear_to_pq(Lw);
++  float max_lum = linear_to_pq(Lmax) / pq_Lw;
++  E = min(E / pq_Lw, 1.0f);
+   float KS = 1.5 * max_lum - 0.5;
+-  float b = min_lum;
+-  if (E >= KS) {
++  if (E > KS) {
+     float T = (E - KS) /  (1 - KS);
+     float T_2 = T * T;
+     float T_3 = T_2 * T;
+@@ -474,14 +474,13 @@ float EETF(float E, float Lw, float Lb, float Lmax, float Lmin) {
+         + (T_3 - 2 * T_2 + T) * (1 - KS)
+         + (- 2 * T_3 + 3 * T_2) * max_lum;
+   }
+-  E = E + b * pow(1 - E, 4);
+-  return E * pqdiff_LwLb + pq_Lb;
++  return E * pq_Lw;
+ }
+ 
+ constant bool present_backbuffer_size_matched [[function_constant(kPresentFCIndex_BackbufferSizeMatched)]];
+ constant bool present_backbuffer_is_srgb [[function_constant(kPresentFCIndex_BackbufferIsSRGB)]];
+ constant bool present_hdr_pq [[function_constant(kPresentFCIndex_HDRPQ)]];
+-constant bool present_with_hdr_metadata [[function_constant(kPresentFCIndex_WithHDRMetadata)]];
++constant bool present_hdr [[function_constant(kPresentFCIndex_HDR)]];
+ constant bool present_backbuffer_is_ms [[function_constant(kPresentFCIndex_BackbufferIsMS)]];
+ constant bool present_backbuffer_is_not_ms = !present_backbuffer_is_ms;
+ constant bool present_gamma_enabled [[function_constant(kPresentFCIndex_GammaEnabled)]];
+@@ -491,13 +490,12 @@ constexpr sampler s(coord::normalized);
+ constexpr sampler gamma_sampler(coord::normalized, filter::linear, address::clamp_to_edge);
+ 
+ struct MullionPresentMetadata {
+-  float edr_scale;
+   float max_content_luminance;
+   float max_display_luminance;
+-  // MullionPresentation: the part of the back buffer that is presented, from its origin, as a fraction of each side;
+-  // the target's size over the picture's; the picture's quarter turns in the back buffer, as rows and what they
+-  // add; and what is around a picture smaller than the target
+-  float2 source;
++  // MullionPresentation, which C++ aligns to its largest member: the part of the back buffer that is presented, from its
++  // origin, as a fraction of each side; the target's size over the picture's; the picture's quarter turns in the back
++  // buffer, as rows and what they add; and what is around a picture smaller than the target
++  alignas(16) float2 source;
+   float2 scale;
+   float4 turn;
+   float2 shift;
+@@ -537,38 +535,26 @@ float3 to_srgb(float3 linear) {
+   if (any(at >= 1))
+     output = meta.background;
+   float3 output_rgb = output.xyz;
+-  if (present_gamma_enabled && !present_hdr_pq && !present_with_hdr_metadata) {
++  if (present_gamma_enabled && !present_hdr_pq) {
+     output_rgb = float3(
+         gamma_lut.sample(gamma_sampler, float2(output_rgb.r, 0.5)).r,
+         gamma_lut.sample(gamma_sampler, float2(output_rgb.g, 0.5)).g,
+         gamma_lut.sample(gamma_sampler, float2(output_rgb.b, 0.5)).b);
+   }
+-  float edr_scale = meta.edr_scale;
+   if (present_backbuffer_is_srgb)
+     output_rgb = to_srgb(output_rgb);
+-  if (present_hdr_pq)
+-    output_rgb = pq_to_linear(output_rgb);
+-  else if (present_with_hdr_metadata)
+-    output_rgb = output_rgb * 80; // to nits
+-  if (present_with_hdr_metadata) {
+-    // tone mapping: BT.2408 EETF + maxRGB
+-    float max_content_luminance = meta.max_content_luminance;
+-    float min_content_luminance = 1; // in case of division by 0
+-    float max_display_luminance = meta.max_display_luminance;
+-    float min_display_luminance = 0;
+-    float3 clamped = clamp(output_rgb, float3(min_content_luminance), float3(max_content_luminance));
+-    float3 clamped_pq = linear_to_pq(clamped);
+-    float maxRGB = max3(clamped_pq.x, clamped_pq.y, clamped_pq.z);
+-    float maxRGB2 = EETF(
+-      maxRGB, max_content_luminance, min_content_luminance, max_display_luminance, min_display_luminance
+-    );
+-    output_rgb = pq_to_linear(maxRGB2) / pq_to_linear(maxRGB) * clamped;
++  if (present_hdr) {
++    // tone mapping: BT.2408 EETF + maxRGB. a color below the knee is not touched
++    float3 pq = present_hdr_pq ? output_rgb : linear_to_pq(max(output_rgb, 0.0f) * 80);
++    float maxRGB = max3(pq.x, pq.y, pq.z);
++    float maxRGB2 = EETF(maxRGB, meta.max_content_luminance, meta.max_display_luminance);
++    if (maxRGB2 < maxRGB) {
++      float scale = pq_to_linear(maxRGB2) / pq_to_linear(maxRGB);
++      output_rgb = present_hdr_pq ? linear_to_pq(pq_to_linear(output_rgb) * scale) : output_rgb * scale;
++    }
++    if (!present_hdr_pq)
++      output_rgb *= 0.8; // scRGB's 1.0 is 80 nits, the layer's is 100
+   }
+-  output_rgb *= edr_scale;
+-  if (present_hdr_pq)
+-    output_rgb = linear_to_pq(output_rgb);
+-  else if (present_with_hdr_metadata)
+-    output_rgb = output_rgb / 80;
+   return float4(output_rgb, output.w);
+ }
+ 
+diff --git a/src/mullion/mullion_command_constants.hpp b/src/mullion/mullion_command_constants.hpp
+index 6cae946..70330a8 100644
+--- a/src/mullion/mullion_command_constants.hpp
++++ b/src/mullion/mullion_command_constants.hpp
+@@ -48,7 +48,7 @@ struct PipelineStatisticsDispatch {
+ constexpr CONSTANT auto kPresentFCIndex_BackbufferSizeMatched = 0x100;
+ constexpr CONSTANT auto kPresentFCIndex_BackbufferIsSRGB = 0x103;
+ constexpr CONSTANT auto kPresentFCIndex_HDRPQ = 0x101;
+-constexpr CONSTANT auto kPresentFCIndex_WithHDRMetadata = 0x102;
++constexpr CONSTANT auto kPresentFCIndex_HDR = 0x102;
+ constexpr CONSTANT auto kPresentFCIndex_BackbufferIsMS = 0x104;
+ constexpr CONSTANT auto kPresentFCIndex_GammaEnabled = 0x105;
+ constexpr CONSTANT auto kPresentFCIndex_BackbufferIsXRBias = kPresentFCIndex_GammaEnabled + 1;
+diff --git a/src/mullion/mullion_presenter.cpp b/src/mullion/mullion_presenter.cpp
+index 0c8ea73..d3948fd 100644
+--- a/src/mullion/mullion_presenter.cpp
++++ b/src/mullion/mullion_presenter.cpp
+@@ -155,13 +155,17 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
+                       : has_hdr_metadata_          ? &hdr_metadata_
+                                                    : nullptr;
+   if (unlikely(!pso_valid.test_and_set()))
+-    buildRenderPipelineState(
+-        final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1,
+-        gamma_version_ != 0
+-    );
++    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr, sample_count_ > 1, gamma_version_ != 0);
+ 
+   MullionPresentMetadata metadata;
+ 
++  metadata.presentation = presentation_;
++  // a Metal layer shows 100 nits (PQ), or 1.0, as the display's white, however bright a user sets that. the brighter
++  // it is, the less the display can be above it: only what is brighter than that is made darker, not the whole frame
++  // (Apple, Performing your own tone mapping: "they typically expect midtones to increase and highlights to be
++  // compressed"). a program draws for the most that the display can ever be, which is what GetDesc1 tells it
++  metadata.max_content_luminance = display_edr_value_.maximum_potential_edr_color_component_value * 100;
++  metadata.max_display_luminance = std::max(display_edr_value_.maximum_edr_color_component_value, 1.f) * 100;
+   if (auto now = display_edr_value_.maximum_edr_color_component_value;
+       is_hdr && std::abs(now / logged_edr_value_ - 1) > 0.1f &&
+       (!logged_edr_value_ || present_id > logged_edr_present_ + 300)) {
+@@ -172,26 +176,11 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
+         display_edr_value_.maximum_potential_edr_color_component_value, " at most"
+     ));
+   }
+-
+-  metadata.presentation = presentation_;
+-  metadata.edr_scale = 1.0;
+-  metadata.max_content_luminance = 10000;
+-  metadata.max_display_luminance = display_edr_value_.maximum_potential_edr_color_component_value * 100;
+-
+-  if (is_hdr) {
+-    metadata.edr_scale = display_edr_value_.maximum_edr_color_component_value /
+-                display_edr_value_.maximum_potential_edr_color_component_value;
+-
+-    if (hdr_metadata) {
+-      metadata.max_content_luminance = std::max<uint32_t>(
+-          {(uint32_t)metadata.max_display_luminance, hdr_metadata->max_content_light_level,
+-           hdr_metadata->max_mastering_luminance, hdr_metadata->max_frame_average_light_level}
+-      );
+-    }
+-  }
+-
+-  if (final_colorspace == WMTColorSpaceHDR_scRGB)
+-    metadata.edr_scale *= 0.8;
++  if (is_hdr && hdr_metadata)
++    metadata.max_content_luminance = std::max<float>(
++        {metadata.max_content_luminance, (float)hdr_metadata->max_content_light_level,
++         (float)hdr_metadata->max_mastering_luminance, (float)hdr_metadata->max_frame_average_light_level}
++    );
+ 
+   return {present_id, metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
+ }
+@@ -395,7 +384,7 @@ Presenter::frameStatistics(DXGI_FRAME_STATISTICS *stats, double refresh_rate) {
+ }
+ 
+ void
+-Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable) {
++Presenter::buildRenderPipelineState(bool is_pq, bool is_hdr, bool is_ms, bool gamma_enable) {
+   auto pool = WMT::MakeAutoreleasePool();
+ 
+   auto library = lib_.getLibrary();
+@@ -404,7 +393,7 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_
+   WMTFunctionConstant constants[] = {
+       {{&true_data}, WMTDataTypeBool, kPresentFCIndex_BackbufferSizeMatched},
+       {{is_pq ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_HDRPQ},
+-      {{with_hdr_metadata ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_WithHDRMetadata},
++      {{is_hdr ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_HDR},
+       // linear values the target takes as sRGB bytes: an sRGB back buffer's, or a linear color space's in a GDI
+       // bitmap, where an sRGB target's own encoding misses D3D11.3 3.2.3.8 by up to 0.8 of a code
+       {{Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || (!layer_ && colorspace_ & WMTColorSpaceSRGBLinear)
+diff --git a/src/mullion/mullion_presenter.hpp b/src/mullion/mullion_presenter.hpp
+index c654d2f..fd25c64 100644
+--- a/src/mullion/mullion_presenter.hpp
++++ b/src/mullion/mullion_presenter.hpp
+@@ -41,7 +41,6 @@ struct MullionPresentation {
+ };
+ 
+ struct MullionPresentMetadata {
+-  float edr_scale;
+   float max_content_luminance;
+   float max_display_luminance;
+   MullionPresentation presentation;
+@@ -142,7 +141,7 @@ public:
+   HRESULT frameStatistics(DXGI_FRAME_STATISTICS *stats, double refresh_rate);
+ 
+ private:
+-  void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
++  void buildRenderPipelineState(bool is_pq, bool is_hdr, bool is_ms, bool gamma_enable);
+ 
+   WMT::Device device_;
+   WMT::MetalLayer layer_;

@@ -1,0 +1,110 @@
+From 95b166b5bb71a756c994f47487eca64ed8c776b2 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 13:35:32 +0100
+Subject: [PATCH] Ray tracing pipelines: made when rays are dispatched
+
+CreateStateObject and AddToStateObject compiled the pipeline of every state
+object. A game makes its state objects with ray tracing switched off, too, and
+Metal took 51 to 72 seconds for one of 19 to 63 shaders. Metal compiles on about
+ten queues, each one job at a time, so new pipelines of the picture waited behind
+it: the picture froze for 20 seconds.
+
+Now the first DispatchRays makes the pipeline. A state object that adds to one
+that rays were dispatched with still gets its own when it is made: the
+application goes on with the old one meanwhile.
+
+The log says how many shaders each pipeline has and how long it took.
+---
+ src/d3d12/d3d12_state_object.cpp | 28 ++++++++++++++++++++++------
+ 1 file changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index e35b2e2..b4fd71c 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -10,6 +10,7 @@
+ #include "util_md5.hpp"
+ #include "sha1/sha1_util.hpp"
+ #include <algorithm>
++#include <atomic>
+ #include <map>
+ #include <optional>
+ #include <span>
+@@ -407,10 +408,12 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject,
+     WMT::Reference<WMT::ComputePipelineState> pipeline;
+     WMT::Reference<WMT::VisibleFunctionTable> table;
+   };
+-  // by call depth, made when the state object is and when its stack size changes: a dispatch only binds one, and
+-  // commands in flight keep using the one they were recorded with. one Metal could not make has no pipeline
++  // by call depth, made when rays are first dispatched, or when the state object is if it grew from one that
++  // dispatches rays, and from then on when its stack size changes. commands in flight keep using the one they were
++  // recorded with. one Metal could not make has no pipeline
+   mullion::mutex pipeline_lock_;
+   std::map<uint32_t, Pipeline> pipelines_;
++  std::atomic<bool> dispatched_ = false;
+ 
+   // the call depth of the pipeline the stack size asks for
+   uint32_t
+@@ -1083,8 +1086,13 @@ public:
+     }
+     if (type_ != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE)
+       return S_OK;
+-    // a state object that is made can dispatch rays: its pipeline is compiled here, where Direct3D 12 compiles one
+-    // and reports what cannot be, and not in the first DispatchRays
++    // an application that adds to a state object it dispatches rays with goes on with that one until the new one is
++    // made: its pipeline is compiled here, where Direct3D 12 compiles one and reports what cannot be. any other is
++    // compiled in its first DispatchRays, which may never come: a game can make its ray tracing state objects with
++    // ray tracing switched off, and Metal takes up to a minute for one, in which it holds up every pipeline that it
++    // queues behind it
++    if (!pParent || !pParent->dispatched_)
++      return S_OK;
+     if (!MakePipeline(CallDepth()).pipeline)
+       return FAIL(E_FAIL);
+     if (device_->NamesPasses())
+@@ -1145,7 +1153,8 @@ public:
+   }
+ 
+   // the pipeline of the new call depth is made here, in the application's set-up, and not in the next DispatchRays
+-  // (the call is "not thread-safe" against a list's ray dispatches: ID3D12StateObjectProperties::SetPipelineStackSize)
++  // (the call is "not thread-safe" against a list's ray dispatches: ID3D12StateObjectProperties::SetPipelineStackSize),
++  // but for a state object that has none yet: its first DispatchRays makes the one of the size set by then
+   void STDMETHODCALLTYPE
+   SetPipelineStackSize(UINT64 PipelineStackSizeInBytes) {
+     if (PipelineStackSizeInBytes >= 0xffffffff)
+@@ -1155,7 +1164,7 @@ public:
+     {
+       std::unique_lock<mullion::mutex> lock(pipeline_lock_);
+       stack_size_ = PipelineStackSizeInBytes;
+-      known = pipelines_.count(CallDepth());
++      known = pipelines_.empty() || pipelines_.count(CallDepth());
+     }
+     if (type_ != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || known)
+       return;
+@@ -1166,6 +1175,7 @@ public:
+   bool
+   GetPipeline(WMT::ComputePipelineState &Pipeline, WMT::VisibleFunctionTable &Table, uint32_t &Flags) {
+     Flags = pipeline_config_.Flags;
++    dispatched_ = true;
+     auto &made = MakePipeline(CallDepth());
+     Pipeline = made.pipeline;
+     Table = made.table;
+@@ -1196,6 +1206,7 @@ public:
+         any_hit |= kind == SM50_RAY_SHADER_ANY_HIT;
+         intersection |= kind == SM50_RAY_SHADER_INTERSECTION;
+       }
++      auto start = std::chrono::steady_clock::now();
+       // with the dispatchers, or without them where Metal cannot make the pipeline
+       for (unsigned attempt = 0; attempt < 2; attempt++) {
+         bool direct = !attempt;
+@@ -1235,6 +1246,11 @@ public:
+         made.pipeline = device_->GetMTLDevice().newLinkedComputePipelineState(info, err);
+         if (made.pipeline) {
+           made.table = made.pipeline.newVisibleFunctionTable(slots.data(), slots.size());
++          auto took = std::chrono::steady_clock::now() - start;
++          Logger::info(str::format(
++              "Ray tracing pipeline of ", linked.size() - std::size(runtime) - dispatching.size(), " shaders made in ",
++              std::chrono::duration_cast<std::chrono::milliseconds>(took).count(), " ms"
++          ));
+           break;
+         }
+         ERR("Failed to create a ray tracing pipeline", direct ? " that calls its shaders directly" : "", ": ",

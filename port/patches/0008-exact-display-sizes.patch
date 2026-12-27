@@ -1,0 +1,66 @@
+From c8e0cd107e546579d9b57775db2d85b6226203ac Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 05:17:39 +0100
+Subject: [PATCH] rt_game.exact_display_sizes: the displays have the sizes
+ macOS gives
+
+A resolution a game saved elsewhere (1800x1169, a MacBook's own) is then still in the list, and a window that covers the
+screen has no thin border.
+---
+ win64/runtime/display.c | 13 ++++++++++---
+ win64/runtime/game.h    |  3 +++
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/win64/runtime/display.c b/win64/runtime/display.c
+index 5ba0497..84bc81c 100644
+--- a/win64/runtime/display.c
++++ b/win64/runtime/display.c
+@@ -6,6 +6,7 @@
+ // Gamma ramps are stored and returned. They are only applied to the real display with RT_GAMMA=1,
+ // because the host's gamma affects the whole screen, not just the game.
+ #include "rt.h"
++#include "game.h"
+ #include <math.h>
+ #include "host/display.h"
+ #include <pthread.h>
+@@ -64,9 +65,9 @@ static int mode_cmp(const void *first_arg, const void *second_arg) {
+ // 21:9 snapped). Mac sizes are often a pixel off a simple ratio (1710x1112 is 855:556, not 20:13), which
+ // left a MacBook's own aspect ratio with a single resolution and odd groups beside it. So every size within
+ // 0.2% of a simple ratio (denominator up to 16) is moved onto it: 1710x1112 -> 1720x1118 (20:13). The
+-// emulated modes are scaled to the screen anyway, so the difference is invisible.
++// emulated modes are scaled to the screen anyway, so the difference is invisible. Not with rt_game.exact_display_sizes.
+ static void snap_ratio(uint32_t *w, uint32_t *h) {
+-    if (!*w || !*h)
++    if (!*w || !*h || rt_game.exact_display_sizes)
+         return;
+     double ratio = (double)*w / *h;
+     for (uint32_t denominator = 1; denominator <= 16; denominator++) {
+@@ -148,7 +149,13 @@ static void disp_init(void) {
+             uint32_t ratio_w = display->w / gcd;
+             uint32_t ratio_h = display->h / gcd;
+             static const uint32_t widths[] = { 1280, 1440, 1600, 1680, 1920, 2240, 2560, 2880, 3200, 3840, 5120 };
+-            for (size_t i = 0; ratio_w <= 64 && i < sizeof widths / sizeof *widths; i++) {
++            for (size_t i = 0; i < sizeof widths / sizeof *widths; i++) {
++                if (ratio_w > 64) {
++                    if (rt_game.exact_display_sizes && widths[i] <= (display->panel_w ? display->panel_w : display->w))
++                        add_mode(display, widths[i], (uint32_t)lround((double)widths[i] * display->h / display->w),
++                                 display->hz);
++                    continue;
++                }
+                 uint32_t multiple = widths[i] / ratio_w;
+                 if (multiple && multiple * ratio_w <= (display->panel_w ? display->panel_w : display->w))
+                     add_mode(display, multiple * ratio_w, multiple * ratio_h, display->hz);
+diff --git a/win64/runtime/game.h b/win64/runtime/game.h
+index 849fc1c..c9ce52b 100644
+--- a/win64/runtime/game.h
++++ b/win64/runtime/game.h
+@@ -135,6 +135,9 @@ typedef struct {
+     // CPUID reports AVX, AVX2, FMA, F16C, BMI1, BMI2, MOVBE and LZCNT (with OSXSAVE, for XGETBV), for a game compiled
+     // for AVX2 and translated with them (RECOMP_AVX=1: recomp64.py --avx). 0: SSE4.2 is the newest reported
+     int cpu_avx2;
++    // The displays and their modes have exactly the sizes macOS gives. 0: a size within 0.2 % of a simple ratio is moved
++    // onto it (3600x2338 becomes 3600x2340, 20:13), for a game that sorts resolutions by their ratio
++    int exact_display_sizes;
+ } RtGame;
+ 
+ extern const RtGame rt_game;

@@ -1,0 +1,55 @@
+From 82fb47ff6c1c69a48a10e9935c80d5b023b65727 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 05:15:19 +0100
+Subject: [PATCH] Semaphores without a maximum: LONG's, not the host's long
+
+LONG_MAX is 2^63 - 1 on macOS and became -1 as a LONG, so in the native build no count ever came back: without
+DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, every Present after the first waited for a second.
+---
+ src/dxgi/dxgi_swapchain.hpp         | 4 ++--
+ src/mullion/mullion_keyed_mutex.cpp | 3 ++-
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/dxgi/dxgi_swapchain.hpp b/src/dxgi/dxgi_swapchain.hpp
+index 36abdd6..4d56cf8 100644
+--- a/src/dxgi/dxgi_swapchain.hpp
++++ b/src/dxgi/dxgi_swapchain.hpp
+@@ -18,7 +18,7 @@
+ #include "util_string.hpp"
+ #include "wsi_window.hpp"
+ #include <atomic>
+-#include <climits>
++#include <limits>
+ #include <cmath>
+ 
+ namespace mullion {
+@@ -535,7 +535,7 @@ public:
+     if (!waitable && !internal_pacing)
+       return;
+     present_semaphore_ =
+-        CreateSemaphore(nullptr, frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : LONG_MAX, nullptr);
++        CreateSemaphore(nullptr, frame_latency, waitable ? DXGI_MAX_SWAP_CHAIN_BUFFERS : std::numeric_limits<LONG>::max(), nullptr);
+     if (waitable)
+       frame_latency_fence_ = std::make_unique<CpuFence>();
+   }
+diff --git a/src/mullion/mullion_keyed_mutex.cpp b/src/mullion/mullion_keyed_mutex.cpp
+index 1fada53..4c20d81 100644
+--- a/src/mullion/mullion_keyed_mutex.cpp
++++ b/src/mullion/mullion_keyed_mutex.cpp
+@@ -19,6 +19,7 @@
+ #include "mullion_keyed_mutex.hpp"
+ #include "log/log.hpp"
+ #include <algorithm>
++#include <limits>
+ #include <random>
+ #include <utility>
+ 
+@@ -114,7 +115,7 @@ bool
+ KeyedMutex::openWake() {
+   char name[sizeof(name_) + 5];
+   snprintf(name, sizeof(name), "%s_wake", name_);
+-  if (!(wake_ = CreateSemaphoreA(nullptr, 0, LONG_MAX, name)))
++  if (!(wake_ = CreateSemaphoreA(nullptr, 0, std::numeric_limits<LONG>::max(), name)))
+     ERR("KeyedMutex: Failed to open the wake semaphore: ", GetLastError());
+   return wake_;
+ }

@@ -1,0 +1,49 @@
+From e6d49ddd71c029611c99d269c2e77845d2ea8cf7 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 03:42:04 +0100
+Subject: [PATCH] rt_game.start_in_exe_dir: the current directory at the start
+ is the exe's folder
+
+---
+ win64/runtime/files.c | 10 +++++-----
+ win64/runtime/game.h  |  3 +++
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/win64/runtime/files.c b/win64/runtime/files.c
+index 07a0b72..8928c51 100644
+--- a/win64/runtime/files.c
++++ b/win64/runtime/files.c
+@@ -79,14 +79,14 @@ extern void I_kernel32_dll_CloseHandle(CPU *c);
+ static char g_root[PATH_MAX];   // host directory behind rt_game.win_dir
+ static char g_data[PATH_MAX];   // host directory holding the other drives
+ #define g_wdir (rt_game.win_dir)   // where the game believes it is installed: the guest path of g_root
+-// The guest's current directory. It starts as win_dir and, for most games, stays there: SetCurrentDirectory is
+-// accepted and ignored. With rt_game.guest_cwd the game can change it (Unreal Engine moves to its Binaries folder and
+-// names everything relative to that: "../../../Game/Content"). A changed value is a malloc'd normalized path that
+-// is never freed, so readers need no lock.
++// The guest's current directory. It starts as win_dir (or the exe's folder: rt_game.start_in_exe_dir) and, for most
++// games, stays there: SetCurrentDirectory is accepted and ignored. With rt_game.guest_cwd the game can change it (Unreal
++// Engine moves to its Binaries folder and names everything relative to that: "../../../Game/Content"). A changed value
++// is a malloc'd normalized path that is never freed, so readers need no lock.
+ static char *_Atomic g_cwd_set;
+ static const char *wcwd(void) {
+     const char *cwd = g_cwd_set;
+-    return cwd ? cwd : rt_game.win_dir;
++    return cwd ? cwd : rt_game.start_in_exe_dir ? rt_exe_win_dir() : rt_game.win_dir;
+ }
+ #define g_wcwd (wcwd())
+ static pthread_once_t paths_once = PTHREAD_ONCE_INIT;
+diff --git a/win64/runtime/game.h b/win64/runtime/game.h
+index e6b5789..849fc1c 100644
+--- a/win64/runtime/game.h
++++ b/win64/runtime/game.h
+@@ -79,6 +79,9 @@ typedef struct {
+     // <game>\\Binaries\\Win64 and names its files "../../../Game/Content/..."). 0: the current directory is always
+     // win_dir
+     int guest_cwd;
++    // The current directory at the start is the exe's folder, as for a program started from its icon, and not win_dir
++    // (they differ when rt_game.exe names a subfolder). For a game that finds its files from there ("..\\config").
++    int start_in_exe_dir;
+     // lowercase hex SHA-256 of the image that is loaded (the game's exe, or the bundled image): any other file is
+     // refused with a message before the game starts. NULL: no check. Translated code only fits the build it was
+     // translated from.

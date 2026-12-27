@@ -1,0 +1,17 @@
+# Never commit game-derived or large artifacts (see docs/RULES.md)
+work/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+# Belt and braces: binaries and dumps should never be in the repo
+*.exe
+*.dll
+*.bundle
+*.cache
+*.redscripts
+*.ws
+*.w3strings
+*.gzf
+*.rep
+*.bin

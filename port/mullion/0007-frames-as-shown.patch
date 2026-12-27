@@ -1,0 +1,276 @@
+From 61ce70d50d38789b904b6c8bb3bfa36b9f238780 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Sat, 26 Dec 2026 13:33:29 +0100
+Subject: [PATCH] Look at frames as the screen is given them
+
+MULLION_D3D12_DUMP_FRAMES writes back buffers, which are the application's work. What
+the presenter makes of them for the layer was not to be seen, and that is where HDR is
+fitted to the display.
+
+- MULLION_D3D12_DUMP_SHOWN=1: these frames are drawn once more as for the layer, and
+  written.
+- MULLION_HEADROOM=<now>:<possible> takes the place of the display's EDR values, so that
+  a test, or a run without a window, sees what a brighter or darker display gets.
+- The log says how bright the display can be with HDR, and when that changes.
+---
+ docs/DEBUGGING.md                 |  5 ++-
+ src/d3d12/d3d12_command_queue.cpp | 52 ++++++++++++++++++++++-----
+ src/mullion/mullion_presenter.cpp | 60 +++++++++++++++++++++++--------
+ src/mullion/mullion_presenter.hpp |  7 +++-
+ 4 files changed, 100 insertions(+), 24 deletions(-)
+
+diff --git a/docs/DEBUGGING.md b/docs/DEBUGGING.md
+index 4da8c2c..e48e45f 100644
+--- a/docs/DEBUGGING.md
++++ b/docs/DEBUGGING.md
+@@ -273,7 +273,10 @@ back, and a synchronization reduction keeps the dependency that fails, not a del
+ `MULLION_D3D12_DUMP_FRAMES=<first>:<count>` writes the back buffers of a run's frames as raw `.frame` files under
+ `MULLION_LOG_PATH` (`<first>:<count>:<every>` leaves frames out between them), and [`tools/frames.py`](../tools/frames.py) finds regions that change for one frame and change
+ back in the next. It does not report corruption that persists, or changes that are small, so empty output does not
+-show that rendering was correct. Neither shows the commands that drew a frame.
++show that rendering was correct. Neither shows the commands that drew a frame. With `MULLION_D3D12_DUMP_SHOWN=1` the
++frames are written as the screen is given them, after the last step, which also fits HDR to the screen.
++`MULLION_HEADROOM=<now>:<possible>` takes the place of what macOS says about how much brighter than its normal white the
++screen can be.
+ 
+ The reduction becomes a test written as [TESTING.md 5](TESTING.md#5-writing-a-test) describes, seen failing before
+ the fix: it is registered in its directory's `meson.build`, and its control is a fault in `tests/breaks` that
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 9b087c4..d599901 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -54,6 +54,8 @@ namespace mullion {
+ 
+ constexpr auto kCommandQueueSize = 32u;
+ const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
++// the frames that MULLION_D3D12_DUMP_FRAMES names are written as the screen is given them, not as the back buffers hold them
++const bool dump_shown = env::getEnvVar("MULLION_D3D12_DUMP_SHOWN") == "1";
+ 
+ // a pass whose every dispatch waits for the one before (a UAV barrier between each two) runs serially, where Metal
+ // orders the dispatches itself and a barrier costs nothing: a concurrent encoder's barriers take longer than that.
+@@ -3008,8 +3010,11 @@ public:
+     );
+   }
+ 
+-  void
+-  DumpFrame(ID3D12Resource *backbuffer, InflightCommandBuffer &inflight, uint64_t id, uint64_t number) {
++  // whether MULLION_D3D12_DUMP_FRAMES names this frame
++  static bool
++  DumpsFrame(uint64_t number) {
++    if (dump_frames.empty())
++      return false;
+     static const auto range = [] {
+       std::array<uint64_t, 3> range{0, 0, 1};
+       auto begin = dump_frames.data(), end = begin + dump_frames.size();
+@@ -3026,7 +3031,15 @@ public:
+       ERR("D3D12 frame range invalid: expected first:count or first:count:every");
+       return std::array<uint64_t, 3>{0, 0, 1};
+     }();
+-    if (number < range[0] || (number - range[0]) % range[2] || (number - range[0]) / range[2] >= range[1])
++    return number >= range[0] && !((number - range[0]) % range[2]) && (number - range[0]) / range[2] < range[1];
++  }
++
++  // `shown`: what the screen is given of the back buffer, to write in its place
++  void
++  DumpFrame(
++      ID3D12Resource *backbuffer, InflightCommandBuffer &inflight, uint64_t id, uint64_t number, WMT::Texture shown = {}
++  ) {
++    if (!DumpsFrame(number))
+       return;
+     static const auto directory = [] {
+       auto path = env::getEnvVar("MULLION_LOG_PATH");
+@@ -3040,6 +3053,15 @@ public:
+       return;
+     D3D12_RESOURCE_DESC desc;
+     backbuffer->GetDesc(&desc);
++    // a layer's pixels have blue first: DXGI's format for that, and none for 10 bits per color
++    bool swap_colors = false;
++    if (shown) {
++      desc.Width = shown.width();
++      desc.Height = shown.height();
++      if (shown.pixelFormat() == WMTPixelFormatBGRA8Unorm)
++        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++      swap_colors = shown.pixelFormat() == WMTPixelFormatBGR10A2Unorm;
++    }
+     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
+     UINT64 row, size;
+     device_->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, &row, &size);
+@@ -3057,7 +3079,7 @@ public:
+     auto resource = static_cast<MTLD3D12Resource *>(backbuffer);
+     auto &view = resource->texture->view(resource->texture->fullView);
+     wmtcmd_blit_copy_from_texture_to_buffer copy{.type = WMTBlitCommandCopyFromTextureToBuffer};
+-    copy.src = view.texture.handle;
++    copy.src = shown ? shown.handle : view.texture.handle;
+     copy.size = {uint32_t(desc.Width), desc.Height, 1};
+     copy.dst = buffer.handle;
+     copy.bytes_per_row = footprint.Footprint.RowPitch;
+@@ -3070,7 +3092,7 @@ public:
+       blit.updateFence(fence_);
+     blit.endEncoding();
+     inflight.completed = [present = std::move(inflight.completed), buffer, pixels = info.memory.get(),
+-                          cmdbuf = inflight.cmdbuf, desc, footprint, row, number, path]() mutable {
++                          cmdbuf = inflight.cmdbuf, desc, footprint, row, number, path, swap_colors]() mutable {
+       if (present)
+         present();
+       // Metal 4's completion comes when the GPU is done, before the status does (SettleFeedback): only an error fails
+@@ -3081,8 +3103,12 @@ public:
+       std::ofstream file(str::topath(path.c_str()).c_str(), std::ios::binary);
+       file << "mullion frame " << number << ' ' << desc.Width << ' ' << desc.Height << ' ' << uint32_t(desc.Format)
+            << ' ' << row << '\n';
+-      for (UINT y = 0; y < desc.Height && file; y++)
+-        file.write((const char *)pixels + uint64_t(y) * footprint.Footprint.RowPitch, row);
++      for (UINT y = 0; y < desc.Height && file; y++) {
++        auto line = (char *)pixels + uint64_t(y) * footprint.Footprint.RowPitch;
++        for (uint32_t *p = (uint32_t *)line, *end = p + (swap_colors ? desc.Width : 0); p < end; p++)
++          *p = (*p & 0xc00ffc00) | (*p >> 20 & 1023) | (*p & 1023) << 20;
++        file.write(line, row);
++      }
+       file.close();
+       if (!file)
+         ERR("D3D12 frame failed: ", path, ": file could not be written");
+@@ -3194,7 +3220,17 @@ public:
+           then();
+       };
+     if (!dump_frames.empty()) {
+-      DumpFrame(backbuffer, *scope.inflight, id, number);
++      WMT::Reference<WMT::Texture> target;
++      if (dump_shown && DumpsFrame(number)) {
++        target = presenter->newTarget(state);
++        presenter->encodeCommandsToTarget(
++            MetalCommandBuffer(cmdbuf), source, state,
++            [&](auto encoder) { WaitAll([&](WMT::Fence fence) { encoder.waitForFence(fence, WMTRenderStageFragment); }); },
++            [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }, inflight_cmdbuf_seq_.load(),
++            nullptr, target
++        );
++      }
++      DumpFrame(backbuffer, *scope.inflight, id, number, target);
+       scope.inflight->settles = true;
+     }
+     scope.inflight->semaphore = hLantecyWaitable;
+diff --git a/src/mullion/mullion_presenter.cpp b/src/mullion/mullion_presenter.cpp
+index df84026..0c8ea73 100644
+--- a/src/mullion/mullion_presenter.cpp
++++ b/src/mullion/mullion_presenter.cpp
+@@ -1,9 +1,12 @@
+ 
+ #include <algorithm>
++#include <cmath>
++#include <cstdio>
+ #include "Metal.hpp"
+ #include "mullion_format.hpp"
+ #include "mullion_presenter.hpp"
+ #include "mullion_diag.hpp"
++#include "util_env.hpp"
+ #include "util_likely.hpp"
+ #include "util_math.hpp"
+ 
+@@ -127,6 +130,20 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
+       layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
+   );
+ 
++  // MULLION_HEADROOM=<now>:<possible>: how much brighter than its normal white the screen can be, instead of what macOS
++  // says (for tests, and to see what another screen or brightness would make of a picture)
++  static const WMTEDRValue headroom = [] {
++    WMTEDRValue value{};
++    if (sscanf(
++            env::getEnvVar("MULLION_HEADROOM").c_str(), "%f:%f", &value.maximum_edr_color_component_value,
++            &value.maximum_potential_edr_color_component_value
++        ) != 2)
++      value = {};
++    return value;
++  }();
++  if (headroom.maximum_edr_color_component_value > 0)
++    display_edr_value_ = headroom;
++
+   if (display_setting_version != display_setting_version_) {
+     display_setting_version_ = display_setting_version;
+     pso_valid.clear();
+@@ -145,6 +162,17 @@ Presenter::synchronizeLayerProperties(uint64_t present_id) {
+ 
+   MullionPresentMetadata metadata;
+ 
++  if (auto now = display_edr_value_.maximum_edr_color_component_value;
++      is_hdr && std::abs(now / logged_edr_value_ - 1) > 0.1f &&
++      (!logged_edr_value_ || present_id > logged_edr_present_ + 300)) {
++    logged_edr_value_ = now;
++    logged_edr_present_ = present_id;
++    Logger::info(str::format(
++        "Present: HDR, the display can be ", now, " times as bright as its white now, ",
++        display_edr_value_.maximum_potential_edr_color_component_value, " at most"
++    ));
++  }
++
+   metadata.presentation = presentation_;
+   metadata.edr_scale = 1.0;
+   metadata.max_content_luminance = 10000;
+@@ -181,6 +209,22 @@ Presenter::acquireDrawable(const PresentState &state) {
+   return drawable;
+ }
+ 
++WMT::Reference<WMT::Texture>
++Presenter::newTarget(const PresentState &state) {
++  WMTTextureInfo texture_info{};
++  texture_info.type = WMTTextureType2D;
++  texture_info.pixel_format = state.layer_props.pixel_format;
++  texture_info.usage = WMTTextureUsageRenderTarget;
++  texture_info.options = WMTResourceStorageModePrivate;
++  texture_info.width = state.layer_props.drawable_width;
++  texture_info.height = state.layer_props.drawable_height;
++  texture_info.depth = 1;
++  texture_info.mipmap_level_count = 1;
++  texture_info.sample_count = 1;
++  texture_info.array_length = 1;
++  return device_.newTexture(texture_info);
++}
++
+ template <typename CommandBuffer, typename Encoder>
+ WMT::MetalDrawable
+ Presenter::encodeCommands(
+@@ -198,20 +242,8 @@ Presenter::encodeCommands(
+     return {};
+   if (drawable)
+     drawable.countPresent(statistics_, state.present_id);
+-  if (!drawable && (!window_target_ || window_target_.width() != width || window_target_.height() != height)) {
+-    WMTTextureInfo texture_info{};
+-    texture_info.type = WMTTextureType2D;
+-    texture_info.pixel_format = state.layer_props.pixel_format;
+-    texture_info.usage = WMTTextureUsageRenderTarget;
+-    texture_info.options = WMTResourceStorageModePrivate;
+-    texture_info.width = width;
+-    texture_info.height = height;
+-    texture_info.depth = 1;
+-    texture_info.mipmap_level_count = 1;
+-    texture_info.sample_count = 1;
+-    texture_info.array_length = 1;
+-    window_target_ = device_.newTexture(texture_info);
+-  }
++  if (!drawable && (!window_target_ || window_target_.width() != width || window_target_.height() != height))
++    window_target_ = newTarget(state);
+   WMT::Texture target = drawable ? drawable.texture() : window_target_;
+   encodeCommandsToTarget(
+       cmdbuf, backbuffer, state, std::move(wait_fences), std::move(update_fences), seq_id, encoder_count, target
+diff --git a/src/mullion/mullion_presenter.hpp b/src/mullion/mullion_presenter.hpp
+index 551c362..c654d2f 100644
+--- a/src/mullion/mullion_presenter.hpp
++++ b/src/mullion/mullion_presenter.hpp
+@@ -129,6 +129,9 @@ public:
+       WMT::Texture target
+   );
+ 
++  // a texture like the layer's drawables
++  WMT::Reference<WMT::Texture> newTarget(const PresentState &state);
++
+   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as
+   // presentDrawableAfterMinimumDuration does); call it once that frame's command buffer has completed. without a
+   // window (a composition swap chain) it only waits
+@@ -154,7 +157,9 @@ private:
+   uint64_t display_setting_version_ = 0;
+   WMTColorSpace display_colorspace_ = WMTColorSpaceSRGB;
+   WMTHDRMetadata display_hdr_metadata_;
+-  WMTEDRValue display_edr_value_{0.0, 1.0};
++  WMTEDRValue display_edr_value_{1.0, 1.0};
++  float logged_edr_value_ = 0; // the last one that the log has, and the present it was logged at
++  uint64_t logged_edr_present_ = 0;
+   MullionPresentation presentation_;
+   uint64_t gamma_version_ = 0;
+   std::array<float, MULLION_GAMMA_CP_COUNT * 4> gamma_lut_rgba_;

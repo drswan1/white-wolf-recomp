@@ -1,0 +1,230 @@
+From 5ad7aec7abbfee3d9debb0727df7ae48ce429eed Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Sat, 26 Dec 2026 23:22:11 +0100
+Subject: [PATCH] A thread waits for its texture writes only where someone
+ reads them
+
+Metal shows a thread what it wrote to a texture only past a fence. The
+translator put one after every write to a texture that the shader also
+reads. Now it stands before the reads, and before what other threads can
+take as a sign that the write is done: an atomic on device memory or a
+barrier of the threadgroup (PublishTextureWritesPass).
+
+The Witcher 3's kernel for depth mips (FidelityFX SPD) takes 0.36 instead of
+1.19 ms on an M5.
+---
+ src/airconv/airconv_context.cpp               |  2 +
+ src/airconv/airconv_public.h                  |  4 +-
+ src/airconv/meson.build                       |  1 +
+ src/airconv/nt/air_builder.cpp                | 11 ++-
+ .../transforms/publish_texture_writes.cpp     | 98 +++++++++++++++++++
+ .../transforms/publish_texture_writes.hpp     | 19 ++++
+ 6 files changed, 130 insertions(+), 5 deletions(-)
+ create mode 100644 src/airconv/transforms/publish_texture_writes.cpp
+ create mode 100644 src/airconv/transforms/publish_texture_writes.hpp
+
+diff --git a/src/airconv/airconv_context.cpp b/src/airconv/airconv_context.cpp
+index c7f17f9..cd6237d 100644
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -47,6 +47,7 @@
+ #include "transforms/lower_16bit_texread.hpp"
+ #include "transforms/merge_sample_branches.hpp"
+ #include "transforms/merge_minmax_branches.hpp"
++#include "transforms/publish_texture_writes.hpp"
+ #include "transforms/simdgroup_implicit_membarrier.hpp"
+ #include "transforms/hoist_loads.hpp"
+ 
+@@ -443,6 +444,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
+     auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
+     if (!skip || !strstr(skip, "simdgroup-barrier"))
+       GlobalCleanupPM.addPass(llvm::air::SimdgroupImplicitMemBarrierPass());
++    GlobalCleanupPM.addPass(llvm::air::PublishTextureWritesPass());
+     GlobalCleanupPM.addPass(llvm::air::GuardOutOfBoundsPass());
+ 
+     // avoid building LoopSimplify, LCSSA, ScalarEvolution and MemorySSA on loop-free functions
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 8fd2ddf..7a40d94 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -6,7 +6,9 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 199
++// Mullion's number is 199. behind it ours have two digits of their own, so that a later Mullion with the number 200
++// doesn't take our shaders in a cache for its own
++#define AIRCONV_VERSION 19901
+ 
+ #ifdef __cplusplus
+ #include <string>
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index ff4293e..c7e0474 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -27,6 +27,7 @@ airconv_src = files([
+  'transforms/lower_16bit_texread.cpp',
+  'transforms/merge_sample_branches.cpp',
+  'transforms/merge_minmax_branches.cpp',
++ 'transforms/publish_texture_writes.cpp',
+  'transforms/simdgroup_implicit_membarrier.cpp',
+ ])
+ 
+diff --git a/src/airconv/nt/air_builder.cpp b/src/airconv/nt/air_builder.cpp
+index ff546cf..e127494 100644
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -593,6 +593,12 @@ AIRBuilder::CreateRead(
+ 
+   auto Attrs = AirAttributes({{1, Attribute::Captures}, {1, Attribute::ReadOnly}}, MemoryEffects::argMemOnly(ModRefInfo::Ref));
+ 
++  // a thread reads what it wrote only past a fence. it stands before the read: after the write, every thread would wait
++  // for each of its writes, also in the many shaders that read the texture back only on a path few threads take. what
++  // other threads need of a write is PublishTextureWritesPass's
++  if (Texture.memory_access == Texture::acesss_readwrite)
++    CreateTextureFence(Texture, Handle);
++
+   SmallVector<Value *> Ops{Handle};
+ 
+   // AIR 2.8's reads take the read sampler after the texture, as Apple's compiler writes them
+@@ -677,10 +683,7 @@ AIRBuilder::CreateWrite(
+     FnName += ".device_coherent";
+   FnName += getTypeOverloadSuffix(getTexelType(Texture), getTexelSign(Texture));
+ 
+-  auto Write = AirCall(FnName, getVoidTy(), Ops, Attrs, {getTextureHandleType(Texture)});
+-  if (Texture.memory_access == Texture::acesss_readwrite) // a thread reads what it wrote only past a fence
+-    CreateTextureFence(Texture, Handle);
+-  return Write;
++  return AirCall(FnName, getVoidTy(), Ops, Attrs, {getTextureHandleType(Texture)});
+ }
+ 
+ std::pair<Value *, Value *>
+diff --git a/src/airconv/transforms/publish_texture_writes.cpp b/src/airconv/transforms/publish_texture_writes.cpp
+new file mode 100644
+index 0000000..bcc7c6d
+--- /dev/null
++++ b/src/airconv/transforms/publish_texture_writes.cpp
+@@ -0,0 +1,98 @@
++#include "publish_texture_writes.hpp"
++#include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/PostOrderIterator.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/IR/CFG.h"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/Support/raw_ostream.h"
++#include "../nt/air_builder.hpp"
++
++namespace llvm::air {
++
++namespace {
++// what an instruction means for the texture writes before it, of a thread's own
++enum class Effect { None, Write, Atomic, Barrier, Fence };
++
++uint64_t
++ConstantOperand(CallInst &Call, unsigned Index) {
++  auto Value = Index < Call.arg_size() ? dyn_cast<ConstantInt>(Call.getArgOperand(Index)) : nullptr;
++  return Value ? Value->getZExtValue() : 0;
++}
++
++Effect
++EffectOf(Instruction &I) {
++  constexpr unsigned kDevice = 1;
++  if (auto RMW = dyn_cast<AtomicRMWInst>(&I))
++    return RMW->getPointerAddressSpace() == kDevice ? Effect::Atomic : Effect::None;
++  if (auto Exchange = dyn_cast<AtomicCmpXchgInst>(&I))
++    return Exchange->getPointerAddressSpace() == kDevice ? Effect::Atomic : Effect::None;
++  auto Call = dyn_cast<CallInst>(&I);
++  auto Callee = Call ? Call->getCalledFunction() : nullptr;
++  if (!Callee)
++    return Effect::None;
++  auto Name = Callee->getName();
++  // a texture call ends with the access the shader declares. nobody reads back what is only written
++  if (Name.starts_with("air.write_texture_"))
++    return ConstantOperand(*Call, Call->arg_size() - 1) == Texture::acesss_readwrite ? Effect::Write : Effect::None;
++  if (Name.starts_with("air.atomic.global."))
++    return Name.starts_with("air.atomic.global.load.") ? Effect::None : Effect::Atomic;
++  // those of textures: air.atomic_fetch_add_explicit_texture_2d and the like
++  if (Name.starts_with("air.atomic_"))
++    return Effect::Atomic;
++  if (Name == "air.wg.barrier")
++    return Effect::Barrier;
++  if (Name == "air.atomic.fence" && (ConstantOperand(*Call, 0) & uint32_t(MemFlags::Texture)) &&
++      ConstantOperand(*Call, 2) == uint32_t(ThreadScope::Device))
++    return Effect::Fence;
++  return Effect::None;
++}
++} // namespace
++
++PreservedAnalyses
++PublishTextureWritesPass::run(Function &F, FunctionAnalysisManager &AM) {
++  if (F.isDeclaration())
++    return PreservedAnalyses::all();
++  // the blocks at whose end a write may be without a fence
++  SmallDenseSet<BasicBlock *> Pending;
++  auto Enters = [&](BasicBlock &Block) {
++    return any_of(predecessors(&Block), [&](auto From) { return Pending.contains(From); });
++  };
++  // a barrier of the threadgroup leaves the write to be published for the others
++  auto After = [](bool Written, Effect Effect) {
++    return Effect == Effect::Write || (Written && Effect != Effect::Atomic && Effect != Effect::Fence);
++  };
++  ReversePostOrderTraversal<Function *> Order(&F);
++  for (bool Changed = true; Changed;) {
++    Changed = false;
++    for (auto Block : Order) {
++      bool Written = Enters(*Block);
++      for (auto &I : *Block)
++        Written = After(Written, EffectOf(I));
++      Changed |= Written && Pending.insert(Block).second;
++    }
++  }
++  bool Changed = false;
++  for (auto Block : Order) {
++    bool Written = Enters(*Block);
++    for (auto &I : *Block) {
++      auto Effect = EffectOf(I);
++      if (Written && Effect == Effect::Atomic) {
++        IRBuilder<> Builder(&I);
++        AIRBuilder(Builder, nulls()).CreateAtomicFence(MemFlags::Texture, ThreadScope::Device);
++        Changed = true;
++      } else if (Written && Effect == Effect::Barrier) {
++        auto &Barrier = cast<CallInst>(I);
++        Barrier.setArgOperand(
++            0, ConstantInt::get(Barrier.getArgOperand(0)->getType(), ConstantOperand(Barrier, 0) | uint32_t(MemFlags::Texture))
++        );
++        Changed = true;
++      }
++      Written = After(Written, Effect);
++    }
++  }
++  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
++}
++
++} // namespace llvm::air
+diff --git a/src/airconv/transforms/publish_texture_writes.hpp b/src/airconv/transforms/publish_texture_writes.hpp
+new file mode 100644
+index 0000000..c0e3dfa
+--- /dev/null
++++ b/src/airconv/transforms/publish_texture_writes.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++#include "llvm/IR/PassManager.h"
++
++/**
++ * What a thread wrote to a texture that the shader also reads is there for the other threads only past a fence of texture
++ * memory. Direct3D's own barriers of unordered access views become such fences (InstSync). but games count on the order
++ * alone, too: a thread writes, then counts itself in a buffer, and the thread that finds itself the last reads what all of
++ * them have written (FidelityFX SPD, in one dispatch for a whole chain of mips). so where a write may still be without a
++ * fence, this pass puts one before an atomic operation on device memory, and has a threadgroup barrier order textures as
++ * well. A fence after every write serves the same, but then every thread waits for each: The Witcher 3's SPD took three
++ * times as long so (1.19 instead of 0.36 ms, M5)
++ */
++
++namespace llvm::air {
++class PublishTextureWritesPass : public PassInfoMixin<PublishTextureWritesPass> {
++public:
++  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
++};
++} // namespace llvm::air

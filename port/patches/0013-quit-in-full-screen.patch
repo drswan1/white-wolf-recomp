@@ -1,0 +1,148 @@
+From ef30b7947b8ced197361226a71a2f772e15ba7f3 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 14:10:27 +0100
+Subject: [PATCH] macOS: Quit reaches a window without a close button
+
+Quit (Command-Q, the Dock, logging out) used performClose:, which does nothing for a borderless window, so a 64-bit game
+that covers the screen could only be ended by force. It now gets its close event as with second_quit_ends and as on SDL.
+RT_INPUT_SCRIPT: "quit" does the same, for tests (host_app_quit).
+---
+ host/ios/window.m      |  3 +++
+ host/macos/window.m    | 11 ++++++++---
+ host/sdl3/window.c     |  4 ++++
+ host/window.h          |  1 +
+ win64/runtime/cocoa.c  |  4 ++++
+ win64/runtime/cocoa.h  |  2 ++
+ win64/runtime/window.c |  7 ++++++-
+ 7 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/host/ios/window.m b/host/ios/window.m
+index 355a37d..29b9b58 100644
+--- a/host/ios/window.m
++++ b/host/ios/window.m
+@@ -325,6 +325,9 @@ void host_app_run(void) {
+         pause();
+ }
+ 
++void host_app_quit(void) {   // iOS has no Quit
++}
++
+ int host_app_is_active(void) {
+     __block int active = 0;
+     host_on_main(^{
+diff --git a/host/macos/window.m b/host/macos/window.m
+index 03f02d5..39d2e3b 100644
+--- a/host/macos/window.m
++++ b/host/macos/window.m
+@@ -97,8 +97,7 @@ static const HostApp *app_setup;
+         close_every_window();
+         return NSTerminateCancel;
+     }
+-    for (NSWindow *window in app.windows)
+-        [window performClose:nil];   // Cmd-Q: every window's close event; the app decides
++    close_every_window();   // the app decides
+     return NSTerminateCancel;
+ }
+ - (void)applicationDidBecomeActive:(NSNotification *)notification {
+@@ -159,6 +158,12 @@ int host_app_is_active(void) {
+     return active;
+ }
+ 
++void host_app_quit(void) {
++    host_on_main(^{
++        [NSApp terminate:nil];
++    });
++}
++
+ int host_is_ui_thread(void) {
+     return [NSThread isMainThread];
+ }
+@@ -598,7 +603,7 @@ static void update_presentation(void) {
+         NSApp.presentationOptions = want;
+ }
+ 
+-// Quit with second_quit_ends: each window's close event, whether or not it has a close button
++// Quit: each window's close event, whether or not it has a close button
+ static void close_every_window(void) {
+     for (NSWindow *window in NSApp.windows)
+         if ([window isKindOfClass:[HostNSWindow class]] && ((HostNSWindow *)window).events->close)
+diff --git a/host/sdl3/window.c b/host/sdl3/window.c
+index d719a94..a6717ed 100644
+--- a/host/sdl3/window.c
++++ b/host/sdl3/window.c
+@@ -153,6 +153,10 @@ int host_app_is_active(void) {
+     return request.flag;
+ }
+ 
++void host_app_quit(void) {
++    SDL_PushEvent(&(SDL_Event){ .type = SDL_EVENT_QUIT });
++}
++
+ int host_windows_exist(void) {
+     return atomic_load(&windows_exist);
+ }
+diff --git a/host/window.h b/host/window.h
+index 73cac76..828d64b 100644
+--- a/host/window.h
++++ b/host/window.h
+@@ -33,6 +33,7 @@ void host_app_start(const HostApp *app);
+ // host_pump). Doesn't return; the program's work runs on other threads.
+ void host_app_run(void);
+ int host_app_is_active(void);   // the app is the one the user is working in
++void host_app_quit(void);   // what the user's Quit does (any thread)
+ 
+ int host_is_ui_thread(void);
+ // Runs work(context) on the UI thread and waits for it.
+diff --git a/win64/runtime/cocoa.c b/win64/runtime/cocoa.c
+index 8aade60..a1153a4 100644
+--- a/win64/runtime/cocoa.c
++++ b/win64/runtime/cocoa.c
+@@ -612,6 +612,10 @@ void cocoa_mouse_by_script(void *window, int dx, int dy, int button, int down) {
+     host_run_on_ui_thread(mouse_by_script_work, &mouse);
+ }
+ 
++void cocoa_quit_by_script(void) {
++    host_app_quit();
++}
++
+ void cocoa_mouse_delta(int *dx, int *dy) {
+     *dx = atomic_exchange(&mouse_dx, 0);
+     *dy = atomic_exchange(&mouse_dy, 0);
+diff --git a/win64/runtime/cocoa.h b/win64/runtime/cocoa.h
+index 60beaa5..3affc15 100644
+--- a/win64/runtime/cocoa.h
++++ b/win64/runtime/cocoa.h
+@@ -36,6 +36,8 @@ void *cocoa_cursor_new(const uint8_t *bgra, int w, int h, int hx, int hy);
+ void cocoa_cursor_free(void *cursor);
+ void cocoa_cursor_set(void *cursor, int blank);   // NULL = system arrow; blank = no cursor image
+ void cocoa_mouse_delta(int *dx, int *dy);   // raw motion accumulated since the last call, pixels
++// RT_INPUT_SCRIPT: the user's Quit
++void cocoa_quit_by_script(void);
+ // RT_INPUT_SCRIPT: motion in pixels (button -1) or a button (0 left, 1 right, 2 middle), as if the window had reported it
+ void cocoa_mouse_by_script(void *w, int dx, int dy, int button, int down);
+ 
+diff --git a/win64/runtime/window.c b/win64/runtime/window.c
+index 45c8142..687c772 100644
+--- a/win64/runtime/window.c
++++ b/win64/runtime/window.c
+@@ -2836,7 +2836,7 @@ void I_user32_dll_CallNextHookEx(CPU *c) {
+ // Items: esc enter up down left right tab space backspace, a mac key code number, or shot=/path.ppm.
+ // "space+1500" holds the key for 1500 ms (60 ms without a number).
+ // "mouse=300/-20+400" moves the mouse 300 of the Mac's points right and 20 up within 400 ms; "click" and "rightclick" are
+-// its buttons.
++// its buttons. "quit" is Command-Q, or Quit in the Dock.
+ // Keys go to the window the game renders into, like real key presses (window messages + DirectInput).
+ #include <pthread.h>
+ #include <unistd.h>
+@@ -2857,6 +2857,11 @@ static void *input_script(void *arg) {
+             rt_log("[input] screenshot %s\n", what + 5);
+             continue;
+         }
++        if (!strcmp(what, "quit")) {
++            rt_log("[input] quit\n");
++            cocoa_quit_by_script();
++            continue;
++        }
+         static const struct {
+             const char *name;
+             uint16_t mac;

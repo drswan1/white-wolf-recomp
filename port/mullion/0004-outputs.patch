@@ -1,0 +1,86 @@
+From 9e862122a9a06b0dd81e62e4bc9ab7794772d2d8 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 05:27:38 +0100
+Subject: [PATCH] The program's monitors are DXGI's outputs in the native build
+
+mullion_host.h asked for them, but nothing called these functions: IDXGIAdapter::EnumOutputs found no output.
+---
+ src/util/wsi_monitor_headless.cpp | 42 ++++++++++++++++++++++---------
+ 1 file changed, 30 insertions(+), 12 deletions(-)
+
+diff --git a/src/util/wsi_monitor_headless.cpp b/src/util/wsi_monitor_headless.cpp
+index 158a37b..6667d9a 100644
+--- a/src/util/wsi_monitor_headless.cpp
++++ b/src/util/wsi_monitor_headless.cpp
+@@ -9,40 +9,58 @@
+  */
+ 
+ #include "wsi_monitor.hpp"
++#include "native/mullion_host.h"
++#include <cstdio>
+ 
++// The program's own monitors (native/mullion_host.h), or none.
+ namespace mullion::wsi {
+ 
+ HMONITOR getDefaultMonitor() {
+-  return nullptr;
++  return enumMonitors(0);
+ }
+ 
+ HMONITOR enumMonitors(uint32_t index) {
+-  return nullptr;
++  return HOST(monitor) ? static_cast<HMONITOR>(HOST(monitor)(index)) : nullptr;
+ }
+ 
+ bool getDisplayName(HMONITOR hMonitor, WCHAR (&Name)[32]) {
++  for (uint32_t index = 0; HMONITOR monitor = enumMonitors(index); index++) {
++    if (monitor != hMonitor)
++      continue;
++    char name[32];
++    int length = snprintf(name, sizeof(name), "\\\\.\\DISPLAY%u", index + 1);
++    for (int i = 0; i <= length; i++)
++      Name[i] = name[i];
++    return true;
++  }
+   return false;
+ }
+ 
+ bool getDesktopCoordinates(HMONITOR hMonitor, RECT *pRect) {
+-  return false;
+-}
+-
+-static inline bool retrieveDisplayMode(HMONITOR hMonitor, DWORD modeNumber,
+-                                       WsiMode *pMode) {
+-  return false;
++  int32_t rect[4];
++  if (!HOST(monitor_rect) || !HOST(monitor_rect)(hMonitor, rect))
++    return false;
++  *pRect = {rect[0], rect[1], rect[2], rect[3]};
++  return true;
+ }
+ 
+ bool getDisplayMode(HMONITOR hMonitor, uint32_t modeNumber, WsiMode *pMode) {
+-  return retrieveDisplayMode(hMonitor, modeNumber, pMode);
++  uint32_t hertz;
++  if (!HOST(monitor_mode) || !HOST(monitor_mode)(hMonitor, modeNumber, &pMode->width, &pMode->height, &hertz))
++    return false;
++  pMode->refreshRate = {hertz * 1000, 1000};
++  pMode->bitsPerPixel = 32;
++  pMode->interlaced = false;
++  return true;
+ }
+ 
+ bool getCurrentDisplayMode(HMONITOR hMonitor, WsiMode *pMode) {
+-  return retrieveDisplayMode(hMonitor, ENUM_CURRENT_SETTINGS, pMode);
++  return getDisplayMode(hMonitor, 0xffffffff, pMode);
+ }
+ 
++// the program never changes the desktop's mode
+ bool getDesktopDisplayMode(HMONITOR hMonitor, WsiMode *pMode) {
+-  return retrieveDisplayMode(hMonitor, ENUM_REGISTRY_SETTINGS, pMode);
++  return getCurrentDisplayMode(hMonitor, pMode);
+ }
+ 
+-} // namespace mullion::wsi
+\ No newline at end of file
++} // namespace mullion::wsi

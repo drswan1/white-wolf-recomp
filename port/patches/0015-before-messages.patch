@@ -1,0 +1,31 @@
+From 7b4661db9694e5b84d3f8c9613b26a40f22f3066 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 18:38:12 +0100
+Subject: [PATCH] rt_before_messages: a game's hook before it looks for new
+ messages
+
+Called at each PeekMessage without a filter, with which a game begins a frame. A game that defines it can wait there,
+so that the frame shows the newest movements of the mouse.
+---
+ win64/runtime/window.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/win64/runtime/window.c b/win64/runtime/window.c
+index 687c772..1a30117 100644
+--- a/win64/runtime/window.c
++++ b/win64/runtime/window.c
+@@ -585,8 +585,14 @@ static void wait_input(void) {
+     pthread_cond_timedwait(&queues_cond, &queues_mutex, &until);
+     pthread_mutex_unlock(&queues_mutex);
+ }
++// a game's hook, called when a thread looks for any new message (PeekMessage without a filter), as a game does at the
++// start of each frame; the game defines it to use it
++__attribute__((weak)) void rt_before_messages(void) {
++}
+ // PeekMessage(msg, hwnd, min, max, flags: PM_REMOVE 1)
+ void I_user32_dll_PeekMessageA(CPU *c) {
++    if (!A1 && !(uint32_t)A2 && !(uint32_t)A3)
++        rt_before_messages();
+     RET(peek(A0, A1, (uint32_t)A2, (uint32_t)A3, (uint32_t)AN(4) & 1));
+ }
+ void I_user32_dll_PeekMessageW(CPU *c) {

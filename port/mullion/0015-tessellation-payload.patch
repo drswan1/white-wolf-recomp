@@ -1,0 +1,2231 @@
+From 28c208752fd7b6e9888617b877b0190162aa99e6 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Sun, 27 Dec 2026 01:18:17 +0100
+Subject: [PATCH] Tessellation: the payload has a record for each patch, and a
+ word for each workload
+
+The hull stage handed the mesh stage every workload's four edges, 52 bytes each
+and up to 64 workloads a patch. The payload may have 16384 bytes, so an object
+threadgroup had room for four patches of The Witcher 3's water, 15.2 KB of it,
+whatever their factors were.
+
+A patch's edges follow from its six factors. The payload now has those once for
+each patch, in a record of 36 bytes, and for each workload a word: the numbers of
+its two frames, which of its edges are the workload's before, and its patch. The
+mesh stage makes the edges again. Eight patches take 6.2 KB.
+
+The mesh stage reads the record where it lies. With a copy of it, and with the
+edges as arrays that a variable picks from, Metal's compiler kept them on the
+stack, and patches of large, unequal factors took twice the time they had before.
+The domain's sides, which the pipeline knows, are passed as a constant. The
+workloads of one side come one after another, so that a workload shares both of
+its edges with the one before it.
+
+The Witcher 3's water, by day at 1920x1080 on Ultra (M5): its vertices take
+0.43 ms and took 0.93 ms. On the bench (tools/graphics/tessellation.py time)
+quads of all sizes take as long as before, small ones three quarters of it, and
+nearly all culled ones two fifths; triangle patches of large, unequal factors
+take a tenth longer. The triangles are the ones they were:
+tests/host/tessellator.cpp compares them with Direct3D's reference tessellator,
+and tools/graphics/tessellation.py's 320 pictures are the same.
+
+AIRCONV_VERSION is 19905: the stores of converted shaders have the old payload.
+(19903 and 19904 were in use for some hours, the latter with a change that has been
+taken back.)
+---
+ src/airconv/airconv_public.h                  |    2 +-
+ src/airconv/dxbc_converter_ts.cpp             |   53 +-
+ src/airconv/nt/dxbc_converter_base.cpp        |   21 +-
+ src/airconv/nt/dxbc_converter_base.hpp        |   15 +-
+ src/airconv/shaders/air_tessellation.metal    | 1046 ++++++++++-------
+ src/airconv/tessellation_limits.hpp           |   12 +
+ .../mullion_tessellation_templates.cpp        |   41 +-
+ tests/host/metal/metal_stdlib                 |    4 +
+ tests/host/tessellation_templates.cpp         |   29 +-
+ tests/host/tessellator.cpp                    |   53 +-
+ 10 files changed, 730 insertions(+), 546 deletions(-)
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 34e685a..4ee2e6e 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -8,7 +8,7 @@
+ 
+ // Mullion's number is 199. behind it ours have two digits of their own, so that a later Mullion with the number 200
+ // doesn't take our shaders in a cache for its own
+-#define AIRCONV_VERSION 19902
++#define AIRCONV_VERSION 19905
+ 
+ #ifdef __cplusplus
+ #include <string>
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+index 4f5de5c..6f3d4cb 100644
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -16,17 +16,6 @@
+ 
+ namespace mullion::dxbc {
+ 
+-// air_tessellation.metal's tess_workload
+-struct TessMeshWorkload {
+-  struct {
+-    uint32_t factor, kept;
+-    uint8_t first;
+-    int8_t segments, owned;
+-    uint8_t kind;
+-  } edge[4];
+-  int32_t patch_index;
+-};
+-
+ TessellatorPartitioning
+ get_partitioning(SM50ShaderInternal *pHullStage) {
+   TessellatorPartitioning partitioning;
+@@ -89,12 +78,11 @@ estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t pat
+ 
+   auto factor_int = get_integer_factor(factor, pHullStage->tessellation_partition);
+   uint32_t max_workload_count = get_max_potential_workload_count(factor_int, pHullStage->tessellation_domain, pHullStage->tessellation_partition);
+-  constexpr uint32_t size_workload_info = sizeof(TessMeshWorkload);
+ 
+-  // the patches' control points and constants, the first patch's number, the workloads, the grid's first
+-  // workload and instance, and the groups of workloads (tessellation_payload_type)
++  // the patches' control points and constants, the first patch's number, the patches' records and workloads, the
++  // grid's first workload and instance, and the groups of workloads (tessellation_payload_type)
+   return cp_size_per_group + pc_size_per_group + sizeof(uint32_t) +
+-         max_workload_count * patch_per_group * size_workload_info + 2 * sizeof(uint32_t) +
++         (tessellation_record_words + max_workload_count) * patch_per_group * sizeof(uint32_t) + 2 * sizeof(uint32_t) +
+          (groups ? (max_workload_count + 1) * patch_per_group * sizeof(uint32_t) : 0);
+ };
+ 
+@@ -192,7 +180,7 @@ tessellation_templates(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_A
+ }
+ 
+ // the payload the hull stage leaves the mesh stage: the control points and patch constants of an object threadgroup's
+-// patches, its first patch's number, and its workloads
++// patches, its first patch's number, and its patches' records and workloads
+ llvm::StructType *
+ tessellation_payload_type(
+     SM50ShaderInternal *pHullStage, uint32_t factor_int, air::AirType &types, llvm::LLVMContext &context,
+@@ -210,7 +198,7 @@ tessellation_payload_type(
+       get_max_potential_workload_count(factor_int, pHullStage->tessellation_domain, pHullStage->tessellation_partition) *
+       patch_per_group;
+   fields.insert(fields.end(), {
+-      types._int, llvm::ArrayType::get(types._int, workloads * sizeof(TessMeshWorkload) / 4),
++      types._int, llvm::ArrayType::get(types._int, tessellation_record_words * patch_per_group + workloads),
+       // the grid's first workload (or group) and first geometry instance
+       types._int, types._int
+   });
+@@ -282,6 +270,16 @@ setup_domain_patch(
+   }
+ }
+ 
++// the payload's workloads (tessellation_payload_type)
++static llvm::Value *
++tessellation_workloads(SM50ShaderInternal *pHullStage, llvm::StructType *payload_type, llvm::Value *payload, llvm::IRBuilder<> &builder) {
++  uint32_t patch_per_group = next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
++  return builder.CreateGEP(
++      payload_type, payload,
++      {builder.getInt32(0), builder.getInt32(3), builder.getInt32(tessellation_record_words * patch_per_group)}
++  );
++}
++
+ // what the domain shader takes of a workload's patch from the payload (its control points, constants and number),
+ // and registers for what it outputs. returns the payload's workloads
+ llvm::Value *
+@@ -292,7 +290,7 @@ setup_domain_stage(
+   auto &builder = ctx.builder;
+   auto &types = ctx.types;
+   auto &resource_map = ctx.resource;
+-  auto data = builder.CreateGEP(payload_type, payload, {builder.getInt32(0), builder.getInt32(3), builder.getInt32(0)});
++  auto data = tessellation_workloads(pHullStage, payload_type, payload, builder);
+   auto batched_patch_start =
+       builder.CreateLoad(types._int, builder.CreateGEP(payload_type, payload, {builder.getInt32(0), builder.getInt32(2)}));
+   auto patch_index = dxbc::Converter(ctx.air, ctx, resource_map).DomainGetPatchIndex(workload_index, data);
+@@ -932,8 +930,14 @@ convert_dxbc_vertex_hull_shader(
+       for (uint32_t i = 1; group_limit && i < 5; i++)
+         builder.CreateStore(builder.getInt32(0), next_at(i));
+       // with templates, a patch a template draws is its meshlets (air_tessellation.metal's emit_template)
++      auto record = builder.CreateGEP(
++          types._int, tessellation_workloads(pHullStage, payload_struct_type, payload, builder),
++          builder.CreateMul(
++              builder.CreateNot(patch_offset_in_group), builder.getInt32(tessellation_record_words)
++          )
++      );
+       dxbc.HullGenerateWorkload(
+-          domain.first, patch_offset_in_group, next_workload, workloads, capacity, groups,
++          domain.first, patch_offset_in_group, next_workload, record, workloads, capacity, groups,
+           templates && groups ? group_limit | 0x80000000u : group_limit, get_partitioning(pHullStage), factors,
+           templates ? function->getArg(templates_idx) : nullptr
+       );
+@@ -941,9 +945,7 @@ convert_dxbc_vertex_hull_shader(
+     };
+     auto workloads_at = [&](llvm::Value *first) {
+       return builder.CreateGEP(
+-          types._int,
+-          builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(3), builder.getInt32(0)}),
+-          builder.CreateMul(first, builder.getInt32(sizeof(TessMeshWorkload) / 4))
++          types._int, tessellation_workloads(pHullStage, payload_struct_type, payload, builder), first
+       );
+     };
+     // the dispatch's mesh threadgroups: one for each workload written or, with groups, each group
+@@ -1374,8 +1376,9 @@ convert_dxbc_tesselator_domain_shader(
+   }
+   // where each of the group's workloads' points start, one a lane
+   auto templates_ptr = templates ? (llvm::Value *)function->getArg(templates_idx) : nullptr;
++  auto sides = tessellation_sides(pHullStage->tessellation_domain);
+   auto layout =
+-      group_limit ? dxbc.DomainGetGroupLayout(workload_index, group_end, thread_index, data, templates_ptr) : nullptr;
++      group_limit ? dxbc.DomainGetGroupLayout(workload_index, group_end, thread_index, data, templates_ptr, sides) : nullptr;
+   auto preheader = builder.GetInsertBlock();
+   builder.CreateBr(vertex_start);
+ 
+@@ -1393,7 +1396,7 @@ convert_dxbc_tesselator_domain_shader(
+                           )
+                         : group_limit
+                             ? dxbc.DomainGetGroupLocation(
+-                                  workload_index, group_end, actual_thread_index, layout, data, templates_ptr
++                                  workload_index, group_end, actual_thread_index, layout, data, templates_ptr, sides
+                               )
+                             : dxbc.DomainGetLocation(workload_index, actual_thread_index, data);
+ 
+@@ -1589,7 +1592,7 @@ convert_dxbc_tesselator_domain_shader(
+     );
+   else if (group_limit) {
+     dxbc.DomainGenerateGroup(
+-        workload_index, group_end, data, get_output_primitive(pHullStage), behind_ptr, thread_index, templates_ptr
++        workload_index, group_end, data, get_output_primitive(pHullStage), behind_ptr, thread_index, templates_ptr, sides
+     );
+     // a group may have more primitives than vertices, and only as many have their patch's number from the vertices'
+     // threads: every primitive the mesh may have gets it here
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 5886e55..d8d2520 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -4097,19 +4097,18 @@ Converter::operator()(const InstCut &Inst) {
+ 
+ void
+ Converter::HullGenerateWorkload(
+-    const char *Domain, llvm::Value *PatchIndex, llvm::Value *CountPtr, llvm::Value *DataPtr, uint32_t Capacity,
+-    llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
++    const char *Domain, llvm::Value *PatchIndex, llvm::Value *CountPtr, llvm::Value *RecordPtr, llvm::Value *DataPtr,
++    uint32_t Capacity, llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
+     llvm::ArrayRef<llvm::Value *> TessFactors, llvm::Value *Templates
+ ) {
+   using namespace llvm;
+ 
+-  // with groups the workloads are read back too (a workload's edges shared with the one before it)
+-  auto Attrs = GroupLimit ? air.AirAttributes({{5, Attribute::WriteOnly}})
+-                          : air.AirAttributes({{3, Attribute::WriteOnly}, {5, Attribute::WriteOnly}});
++  auto Attrs = air.AirAttributes({{3, Attribute::WriteOnly}, {4, Attribute::WriteOnly}, {6, Attribute::WriteOnly}});
+ 
+   SmallVector<Value *> Ops{
+       PatchIndex,
+       CountPtr,
++      RecordPtr,
+       DataPtr,
+       ir.getInt32(Capacity),
+       GroupsPtr ? GroupsPtr : llvm::Constant::getNullValue(DataPtr->getType()),
+@@ -4171,13 +4170,13 @@ Converter::DomainGetLocation(llvm::Value *WorkloadIndex, llvm::Value *ThreadInde
+ 
+ llvm::Value *
+ Converter::DomainGetGroupLayout(
+-    llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates
++    llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates, uint32_t Sides
+ ) {
+   using namespace llvm;
+ 
+   auto Attrs = air.AirAttributes({{4, Attribute::ReadOnly}, {4, Attribute::Captures}}, MemoryEffects::readOnly());
+   SmallVector<Value *> Ops{
+-      First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
++      First, End, Lane, DataPtr, Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)), ir.getInt32(Sides)
+   };
+   return air.AirCall("mullion.get_group_layout", air.getIntTy(4), Ops, Attrs);
+ }
+@@ -4185,14 +4184,14 @@ Converter::DomainGetGroupLayout(
+ std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
+ Converter::DomainGetGroupLocation(
+     llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
+-    llvm::Value *Templates
++    llvm::Value *Templates, uint32_t Sides
+ ) {
+   using namespace llvm;
+ 
+   auto Attrs = air.AirAttributes({{5, Attribute::ReadOnly}, {5, Attribute::Captures}}, MemoryEffects::readOnly());
+   SmallVector<Value *> Ops{
+       First, End, ThreadIndex, Layout, DataPtr,
+-      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
++      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)), ir.getInt32(Sides)
+   };
+   auto Return = air.AirCall(
+       "mullion.get_group_location",
+@@ -4207,7 +4206,7 @@ Converter::DomainGetGroupLocation(
+ void
+ Converter::DomainGenerateGroup(
+     llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
+-    llvm::Value *Behind, llvm::Value *Lane, llvm::Value *Templates
++    llvm::Value *Behind, llvm::Value *Lane, llvm::Value *Templates, uint32_t Sides
+ ) {
+   using namespace llvm;
+ 
+@@ -4215,7 +4214,7 @@ Converter::DomainGenerateGroup(
+   auto TyBehind = ir.getPtrTy(3);
+   SmallVector<Value *> Ops{
+       First, End, DataPtr, air.getMeshHandle(), Behind ? Behind : llvm::Constant::getNullValue(TyBehind), Lane,
+-      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1))
++      Templates ? Templates : llvm::Constant::getNullValue(ir.getPtrTy(1)), ir.getInt32(Sides)
+   };
+   const char *Suffix = Primitive == TessellatorOutputPrimitive::point          ? ".point"
+                        : Primitive == TessellatorOutputPrimitive::line         ? ".line"
+diff --git a/src/airconv/nt/dxbc_converter_base.hpp b/src/airconv/nt/dxbc_converter_base.hpp
+index 3b1865f..e7a0715 100644
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -820,12 +820,13 @@ public:
+   bool IsCubeSample(const TextureResourceHandle &Tex);
+ 
+ 
+-  // `Domain`: quad, triangle or isoline. `Capacity`: the workloads `DataPtr` has room for. `GroupsPtr`: where
++  // `Domain`: quad, triangle or isoline. `RecordPtr`: where the patch's record goes (air_tessellation.metal's
++  // tess_record). `Capacity`: the workloads `DataPtr` has room for. `GroupsPtr`: where
+   // groups of workloads of at most `GroupLimit` vertices begin (null and 0: no groups). `TessFactors`: the inside's,
+   // then the edges'; an isoline's density, then its detail
+   void HullGenerateWorkload(
+-      const char *Domain, llvm::Value *PatchIndex, llvm::Value *CountPtr, llvm::Value *DataPtr, uint32_t Capacity,
+-      llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
++      const char *Domain, llvm::Value *PatchIndex, llvm::Value *CountPtr, llvm::Value *RecordPtr, llvm::Value *DataPtr,
++      uint32_t Capacity, llvm::Value *GroupsPtr, uint32_t GroupLimit, TessellatorPartitioning Partitioning,
+       llvm::ArrayRef<llvm::Value *> TessFactors, llvm::Value *Templates
+   );
+ 
+@@ -834,14 +835,16 @@ public:
+   // make together, `Lane` being each one's
+   // `Templates`: the device's tessellation templates (SM50_BINDING_INDEX_TESSELLATION_TEMPLATES), or null
+   llvm::Value *
+-  DomainGetGroupLayout(llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates);
++  DomainGetGroupLayout(
++      llvm::Value *First, llvm::Value *End, llvm::Value *Lane, llvm::Value *DataPtr, llvm::Value *Templates, uint32_t Sides
++  );
+   std::tuple<llvm::Value *, llvm::Value *, llvm::Value *> DomainGetGroupLocation(
+       llvm::Value *First, llvm::Value *End, llvm::Value *ThreadIndex, llvm::Value *Layout, llvm::Value *DataPtr,
+-      llvm::Value *Templates
++      llvm::Value *Templates, uint32_t Sides
+   );
+   void DomainGenerateGroup(
+       llvm::Value *First, llvm::Value *End, llvm::Value *DataPtr, TessellatorOutputPrimitive Primitive,
+-      llvm::Value *Behind, llvm::Value *Lane, llvm::Value *Templates
++      llvm::Value *Behind, llvm::Value *Lane, llvm::Value *Templates, uint32_t Sides
+   );
+ 
+   llvm::Value *DomainGetPatchIndex(llvm::Value *WorkloadIndex, llvm::Value *DataPtr);
+diff --git a/src/airconv/shaders/air_tessellation.metal b/src/airconv/shaders/air_tessellation.metal
+index 514061c..da357fa 100644
+--- a/src/airconv/shaders/air_tessellation.metal
++++ b/src/airconv/shaders/air_tessellation.metal
+@@ -153,26 +153,28 @@ enum edge_kind : uchar {
+ 
+ // a run of points along one side of a ring
+ struct tess_edge {
+-  fxp factor;    // the factor whose partition places the points
+-  fxp kept;      // the coordinate that is the same for all of them
+-  uchar first;   // the first point's index on the partition
+-  char segments; // its points less one, or -1 for no edge
+-  char owned;    // how many of them, from the first, the workload outputs when the tessellator outputs points
++  fxp factor;         // the factor whose partition places the points
++  tess_factor across; // the one that places the coordinate which is the same for all of them (kept_of), at its point
++  uchar kept;         // `kept`; or domain_side, for the domain's side at 0 or at 1
++  uchar first;        // the first point's index on the partition
++  char segments;      // its points less one, or -1 for no edge
++  char owned;         // how many of them, from the first, the workload outputs when the tessellator outputs points
+   uchar kind;
+ };
+ 
+-constexpr constant tess_edge no_edge = {0, 0, 0, -1, 0, 0};
++constexpr constant tess_factor domain_side = {0, false};
++constexpr constant tess_edge no_edge = {0, {0, false}, 0, 0, -1, 0, 0};
+ 
+ struct tess_workload {
+   // a frame's inner edge, then its outer edge; then the second frame's
+   tess_edge edge[4];
+-  int patch_index;
+ };
+ 
+ tess_edge
+-run(uchar kind, tess_factor factor, int start, int end, bool reverse, fxp kept, int owned = 0) {
++run(uchar kind, tess_factor factor, int start, int end, bool reverse, tess_factor across, int kept, int owned = 0) {
+   return {factor.value,
+-          kept,
++          across,
++          uchar(kept),
+           uchar(reverse ? end : start),
+           char(end - start),
+           char(owned),
+@@ -183,8 +185,80 @@ struct tess_frame {
+   tess_edge inner, outer;
+ };
+ 
++// a patch: its factors and what make_patch made of them. the payload keeps one for each patch, from which the mesh stage
++// makes the patch's frames again (workload_of). the records come before the workloads, the first patch's last (record_at)
++struct tess_record {
++  fxp factor[6];  // a quad's edges' u = 0, v = 0, u = 1, v = 1 and its inside's along u and v; a triangle's edges'
++                  // u = 0, v = 0, w = 0, then its inside's in factor[4]; what places an isoline patch's lines, then
++                  // their points
++  uchar odd;      // a bit for each factor's parity
++  uchar sides;    // the patch's: 4, 3, or 1 for isolines
++  uchar interior; // drawn from the interior template of its inside's points (tess_template)
++  uchar n[2];     // the points of a quad's inside factors, a triangle's inside in n[0]; an isoline patch's lines and
++                  // the segments of each
++  uchar ring0[4]; // the segments of ring 0's sides, their edges' factors'
++};
++
++// the patches read their record where it lies, `Record` being a pointer to it: the hull stage's own, or the payload's. a
++// copy whose side a variable picks stays on the stack: with one, the mesh stage of patches of large, unequal factors took
++// half as long again (M5)
++template <typename Record>
++tess_factor
++factor_of(Record r, int i) {
++  return {r->factor[i], bool(r->odd >> i & 1)};
++}
++
+ constexpr constant tess_frame no_frame = {no_edge, no_edge};
+ 
++// a patch's frames are numbered: every ring's sides, then the last frame, inside the last ring
++constant constexpr int no_number = 0xff;
++
++template <typename Patch>
++tess_frame
++numbered_frame(Patch patch, int f) {
++  if (f == no_number)
++    return no_frame;
++  if (f < patch.rings() * Patch::sides)
++    return patch.frame(f / Patch::sides, f % Patch::sides);
++  return {patch.last_edge(false), patch.last_edge(true)};
++}
++
++// the segments of frame f's inner and outer edge, -1 for none
++template <typename Patch>
++int2
++frame_segments(Patch patch, int f) {
++  if (f == no_number)
++    return int2(-1, -1);
++  int ring = f / Patch::sides, s = patch.side_of(f % Patch::sides);
++  return ring < patch.rings() ? int2(patch.segments(ring + 1, s), patch.segments(ring, s)) : patch.last_segments();
++}
++
++template <typename Patch>
++tess_workload
++workload_of(Patch patch, int a, int b) {
++  tess_frame first = numbered_frame(patch, a), second = numbered_frame(patch, b);
++  return {{first.inner, first.outer, second.inner, second.outer}};
++}
++
++// what the payload keeps of a workload: its frames' numbers, which of its edges are the workload's before (emit), and its
++// patch's place in the object threadgroup, whose record (tess_record) has the rest. a payload costs the GPU time by its
++// size, used or not: with each workload's edges in it, 52 bytes a workload and 64 workloads a patch, The Witcher 3's water
++// took 0.93 ms for its vertices; with a word 0.43 ms, and 0.07 ms more with 3500 bytes that nobody used (M5)
++uint
++workload_word(int a, int b, int shared, int patch_index) {
++  return a | b << 8 | shared << 15 | patch_index << 18;
++}
++
++int
++word_shared(uint word) {
++  return word >> 15 & 6;
++}
++
++int
++word_patch(uint word) {
++  return word >> 18;
++}
++
+ // where a patch writes its workloads: the payload's room for its threadgroup's, and the place of the patch's next
+ // one, which counts them. the patches' workloads follow each other in the patches' order, so a patch starts where
+ // those before it end: it is counted first, with no room, and written once every patch of the threadgroup is counted.
+@@ -195,7 +269,7 @@ constexpr constant tess_frame no_frame = {no_edge, no_edge};
+ // writes its workloads in a room of its own, at once, and each group as the place of its first workload and, in the
+ // upper 16 bits, the end of its last
+ struct tess_output {
+-  object_data tess_workload *workloads;
++  object_data uint *workloads; // workload_word
+   // the place of the patch's next workload; with groups, then the next group's, the vertices of the group being
+   // filled (0 before the patch's first), the group's first workload, and the most primitives the group has
+   thread int *next;
+@@ -205,97 +279,75 @@ struct tess_output {
+   int group_limit;
+ };
+ 
+-// a frame's vertices: its edges' points
+-int
+-vertices(tess_frame frame) {
+-  return frame.inner.segments + 1 + frame.outer.segments + 1;
+-}
+-
+-// whether two edges have the same points: an edge's points are a function of these (point)
+-bool
+-same_points(tess_edge a, tess_edge b) {
+-  uchar placing = edge_kind_mask | edge_odd | edge_reverse;
+-  return a.segments >= 0 && a.factor == b.factor && a.kept == b.kept && a.first == b.first &&
+-         a.segments == b.segments && (a.kind & placing) == (b.kind & placing);
+-}
+-
+-// the edges of a workload that are an edge of the one before it, as a group lays a side's workloads out: its first
+-// frame's outer edge, ring i + 1's, is the inner edge of the one before's first; its second frame's inner edge, ring
+-// j's, the outer edge of the one before's second. a bit each, for edges 1 and 2
+-int
+-shared_edges(tess_workload before, tess_workload workload) {
+-  return (same_points(before.edge[0], workload.edge[1]) ? 2 : 0) | (same_points(before.edge[3], workload.edge[2]) ? 4 : 0);
+-}
+-
++// the vertices of a workload's four edges, its first frame's segments and its second's
+ int
+-shared_vertices(tess_workload before, tess_workload workload) {
+-  int shared = shared_edges(before, workload);
+-  return (shared & 2 ? workload.edge[1].segments + 1 : 0) + (shared & 4 ? workload.edge[2].segments + 1 : 0);
++vertices(int2 first, int2 second) {
++  return first.x + first.y + second.x + second.y + 4;
+ }
+ 
+-// the payload has room for the most workloads its patches can have (get_max_potential_workload_count): one past it
+-// is not written
++// the patch's workload of its frames `a` and `b`. `shared` has a bit each for its edges 1 and 2 that are an edge of the
++// workload before it, whose points it takes from that one when they are in one group (place_edges). the payload has room
++// for the most workloads its patches can have (get_max_potential_workload_count): one past it is not written
++template <typename Patch>
+ void
+-emit(tess_output out, tess_frame a, tess_frame b) {
++emit(Patch patch, tess_output out, int a, int b, int shared = 0) {
+   int index = out.next[0]++;
+-  tess_workload workload = {{a.inner, a.outer, b.inner, b.outer}, out.patch_index};
+-  if (index < out.capacity)
+-    out.workloads[index] = workload;
+-  if (!out.group_limit)
+-    return;
+-  int added = vertices(a) + vertices(b);
+-  // a workload after another of its group takes the points it shares with it from it (place_edges)
+-  int shared = 0;
+-  if (out.next[2] && index - 1 < out.capacity) {
+-    tess_workload before = out.workloads[index - 1];
+-    shared = shared_vertices(before, workload);
+-  }
+-  // a group has fewer workloads than a SIMD group has lanes: one each, and one past them (get_group_layout)
+-  if (out.next[2] && out.next[2] + added - shared <= (out.group_limit & 0xffff) &&
+-      out.next[4] + added <= out.group_limit >> 16 && index - out.next[3] < 31) {
+-    out.next[2] += added - shared;
+-    out.next[4] += added;
+-  } else {
+-    out.next[1]++;
+-    out.next[2] = added;
+-    out.next[3] = index;
+-    out.next[4] = added;
++  if (out.group_limit) {
++    int2 first = frame_segments(patch, a), second = frame_segments(patch, b);
++    int added = vertices(first, second);
++    int own = added - (shared & 2 ? first.y + 1 : 0) - (shared & 4 ? second.x + 1 : 0);
++    // a group has fewer workloads than a SIMD group has lanes: one each, and one past them (get_group_layout)
++    if (out.next[2] && out.next[2] + own <= (out.group_limit & 0xffff) &&
++        out.next[4] + added <= out.group_limit >> 16 && index - out.next[3] < 31) {
++      out.next[2] += own;
++      out.next[4] += added;
++    } else {
++      out.next[1]++;
++      out.next[2] = added;
++      out.next[3] = index;
++      out.next[4] = added;
++    }
++    if (index < out.capacity)
++      out.groups[out.next[1] - 1] = out.next[3] | (index + 1) << 16;
+   }
+   if (index < out.capacity)
+-    out.groups[out.next[1] - 1] = out.next[3] | (index + 1) << 16;
++    out.workloads[index] = workload_word(a, b, shared, out.patch_index);
+ }
+ 
+ // a workload is one frame, or two that are small together: ring i's and ring (rings - 1 - i)'s, counting the rings
+ // of the patch's longer axis, which keeps a workload's points near twice the longest edge's. the frame inside the last
+ // ring, if the patch has one, takes a free place among the middle ring's workloads, or its own.
+ //
+-// with groups, one side's workloads come one after another, ring by ring, then the next side's: a workload then
+-// shares two edges with the one before it (shared_vertices). a patch's primitives may come in any order (D3D11.3
+-// 11.7.9)
++// with groups, one side's workloads come one after another, ring by ring, then the next side's: a workload then shares two
++// edges with the one before it, its first frame's outer edge, ring i's, being the inner edge of that one's first, and its
++// second frame's inner edge, ring j + 1's, the outer edge of that one's second. a patch's primitives may come in any order
++// (D3D11.3 11.7.9)
+ template <typename Patch>
+ void
+ emit_workloads(Patch patch, tess_output out) {
+   bool last = patch.has_last();
+-  int rings = patch.rings(), long_rings = patch.long_rings();
++  // the frames' numbers (numbered_frame)
++  int rings = patch.rings(), long_rings = patch.long_rings(), sides = Patch::sides, last_number = rings * sides;
+   if (out.group_limit) {
+-    for (int t = 0; t < Patch::sides; t++)
++    for (int t = 0; t < sides; t++)
+       for (int i = 0, j = long_rings - 1; i < rings && i < j; i++, j--)
+-        emit(out, patch.frame(i, t), j < rings ? patch.frame(j, t) : no_frame);
++        emit(patch, out, i * sides + t, j < rings ? j * sides + t : no_number, i ? 2 | (j + 1 < rings ? 4 : 0) : 0);
+   } else {
+     for (int i = 0, j = long_rings - 1; i < rings && i < j; i++, j--)
+-      for (int t = 0; t < Patch::sides; t++)
+-        emit(out, patch.frame(i, t), j < rings ? patch.frame(j, t) : no_frame);
++      for (int t = 0; t < sides; t++)
++        emit(patch, out, i * sides + t, j < rings ? j * sides + t : no_number);
+   }
+   // the middle ring, where the rings of the longer axis meet
+   int i = (long_rings - 1) / 2;
+   if ((long_rings & 1) && i < rings)
+-    for (int t = 0; t < Patch::sides; t += 2) {
+-      bool free = t + 1 == Patch::sides;
+-      emit(out, patch.frame(i, t), !free ? patch.frame(i, t + 1) : last ? patch.last_frame() : no_frame);
++    for (int t = 0; t < sides; t += 2) {
++      bool free = t + 1 == sides;
++      int f = i * sides + t;
++      emit(patch, out, f, !free ? f + 1 : last ? last_number : no_number);
+       last = last && !free;
+     }
+   if (last)
+-    emit(out, patch.last_frame(), no_frame);
++    emit(patch, out, last_number, no_number);
+ }
+ 
+ // where an edge's point i is in the domain
+@@ -314,38 +366,41 @@ int
+ ring_number(Patch patch, int s, int i) {
+   int at = i, around = 0;
+   for (int t = 0; t < Patch::sides; t++) {
+-    at += t < s ? patch.ring0[t] : 0;
+-    around += patch.ring0[t];
++    at += t < s ? patch.segments(0, t) : 0;
++    around += patch.segments(0, t);
+   }
+   return s == Patch::sides ? around : at < around ? at : at - around;
+ }
+ 
++template <typename Record>
+ struct quad_patch {
+   enum { sides = 4 };
+-  // the factors of the edges u = 0, v = 0, u = 1, v = 1, and of the inside along u and v
+-  tess_factor out[4], in[2];
+-  // the inside factors' points, and the segments of ring 0's sides, their edges' factors'
+-  int n[2];
+-  int ring0[4];
++  Record r;
+ 
+-  // ring k's side s, around the patch from its edge s
++  // the inside's points along u (axis 0) and v (1)
++  int n(int axis) const { return r->n[axis]; }
++  // the segments of ring k's side s, around the patch from its edge s, and the side
++  int segments(int k, int s) const { return k ? n(~s & 1) - 1 - 2 * k : r->ring0[s]; }
+   tess_edge side(int k, int s) const {
+     bool reverse = s == 0 || s == 3;
+     if (k == 0)
+-      return run(s & 1 ? quad_u : quad_v, out[s], 0, ring0[s], reverse, s >= 2 ? fxp_one : 0);
++      return run(s & 1 ? quad_u : quad_v, factor_of(r, s), 0, segments(0, s), reverse, domain_side, s >= 2);
+     int axis = s & 1 ? 0 : 1, other = 1 - axis;
+-    return run(axis ? quad_v : quad_u, in[axis], k, n[axis] - 1 - k, reverse, place(in[other], s < 2 ? k : n[other] - 1 - k));
++    return run(
++        axis ? quad_v : quad_u, factor_of(r, 4 + axis), k, n(axis) - 1 - k, reverse, factor_of(r, 4 + other),
++        s < 2 ? k : n(other) - 1 - k
++    );
+   }
+-  int shorter() const { return min(n[0], n[1]); }
++  int shorter() const { return min(n(0), n(1)); }
+   int rings() const { return (shorter() - 1) >> 1; }
+-  int long_rings() const { return (max(n[0], n[1]) - 1) >> 1; }
++  int long_rings() const { return (max(n(0), n(1)) - 1) >> 1; }
+   int side_of(int t) const { return 3 - t; }
+   tess_frame frame(int ring, int t) const {
+     int s = side_of(t);
+     tess_frame f = {side(ring + 1, s), side(ring, s)};
+     f.outer.owned = f.outer.segments;
+     // with an odd count of points the middle is a row of them: the inner edge of the sides along it
+-    if ((shorter() & 1) && ring + 1 == rings() && s == (n[0] >= n[1] ? 1 : 2))
++    if ((shorter() & 1) && ring + 1 == rings() && s == (n(0) >= n(1) ? 1 : 2))
+       f.inner.owned = f.inner.segments + 1;
+     if (ring == 0)
+       f.inner.kind |= stitch_transition;
+@@ -353,87 +408,120 @@ struct quad_patch {
+   }
+   // with an even count the last ring is two rows, which are a frame
+   bool has_last() const { return !(shorter() & 1); }
+-  tess_frame last_frame() const {
+-    int k = shorter() / 2 - 1;
+-    // the reference's rows: along u when that axis has more points, cut alike; along v otherwise, the middle quad
+-    // the other way when that axis has an even count too
+-    bool along_u = n[0] > n[1];
+-    tess_frame f = along_u ? tess_frame{side(k, 3), side(k, 1)} : tess_frame{side(k, 2), side(k, 0)};
+-    // the far row, turned to run with the near one
+-    f.inner.first += f.inner.kind & edge_reverse ? -f.inner.segments : f.inner.segments;
+-    f.inner.kind ^= edge_reverse;
+-    f.inner.kind |= stitch_strip | (!along_u && !(n[1] & 1) ? stitch_turned : 0);
+-    f.inner.owned = f.inner.segments + 1;
+-    f.outer.owned = f.outer.segments + 1;
+-    return f;
++  // the reference's rows: along u when that axis has more points, cut alike; along v otherwise, the middle quad the
++  // other way when that axis has an even count too
++  bool last_along_u() const { return n(0) > n(1); }
++  int2 last_segments() const {
++    int k = shorter() / 2 - 1, near = last_along_u();
++    return int2(segments(k, near + 2), segments(k, near));
++  }
++  uchar last_stitch() const { return stitch_strip | (!last_along_u() && !(n(1) & 1) ? stitch_turned : 0); }
++  // the parity of the inside factor along side s
++  bool inside_odd(int s) const { return factor_of(r, 4 + (~s & 1)).odd; }
++  tess_edge last_edge(bool outer) const {
++    tess_edge row = side(shorter() / 2 - 1, last_along_u() + (outer ? 0 : 2));
++    if (!outer) {
++      // the far row, turned to run with the near one
++      row.first += row.kind & edge_reverse ? -row.segments : row.segments;
++      row.kind ^= edge_reverse;
++      row.kind |= last_stitch();
++    }
++    row.owned = row.segments + 1;
++    return row;
+   }
+   // where the last frame's edges run (tess_along): the far row turned against its side
+   tess_along last_along() const {
+-    int k = shorter() / 2 - 1;
+-    return n[0] > n[1] ? tess_along{k, -1 - 3, k, 1} : tess_along{k, -1 - 2, k, 0};
++    int k = shorter() / 2 - 1, near = last_along_u();
++    return {k, -1 - (near + 2), k, near};
+   }
+   // the patch's points, numbered: ring 0's around it (ring_number), then the inside's by the inside factors' grid,
+   // row by row, which numbers the middle row of an odd count once
+   int number(int k, int s, int i) const {
+     if (!k)
+       return ring_number(*this, s, i);
+-    int a = s == 0 ? k : s == 1 ? k + i : s == 2 ? n[0] - 1 - k : n[0] - 1 - k - i;
+-    int b = s == 0 ? n[1] - 1 - k - i : s == 1 ? k : s == 2 ? k + i : n[1] - 1 - k;
+-    return ring_number(*this, sides, 0) + (a - 1) + (b - 1) * (n[0] - 2);
++    int a = s == 0 ? k : s == 1 ? k + i : s == 2 ? n(0) - 1 - k : n(0) - 1 - k - i;
++    int b = s == 0 ? n(1) - 1 - k - i : s == 1 ? k : s == 2 ? k + i : n(1) - 1 - k;
++    return ring_number(*this, sides, 0) + (a - 1) + (b - 1) * (n(0) - 2);
+   }
+ };
+ 
++template <typename Record>
+ struct tri_patch {
+   enum { sides = 3 };
+-  // the factors of the edges u = 0, v = 0, w = 0, and of the inside
+-  tess_factor out[3], in;
+-  int n;
+-  // the segments of ring 0's sides, their edges' factors'
+-  int ring0[3];
++  Record r;
+ 
+-  fxp kept(int k) const { return (place(in, k) * fxp_two_thirds + fxp_half) >> 16; }
++  // the inside's points a side
++  int n() const { return r->n[0]; }
++  tess_factor in() const { return factor_of(r, 4); }
++  // the center's side is its one point
++  int segments(int k, int s) const { return k ? n() - 1 - 2 * k : r->ring0[s]; }
+   tess_edge side(int k, int s) const {
+     if (k == 0)
+-      return run(tri_0 + s, out[s], 0, ring0[s], s != 1, 0);
+-    if (2 * k == n - 1)
+-      return run(tri_center, in, 0, 0, false, 0);
+-    return run(tri_0 + s, in, k, n - 1 - k, s != 1, kept(k));
++      return run(tri_0 + s, factor_of(r, s), 0, segments(0, s), s != 1, domain_side, 0);
++    if (2 * k == n() - 1)
++      return run(tri_center, in(), 0, 0, false, domain_side, 0);
++    return run(tri_0 + s, in(), k, n() - 1 - k, s != 1, in(), k);
+   }
+-  int rings() const { return (n - 1) >> 1; }
++  int rings() const { return (n() - 1) >> 1; }
+   int long_rings() const { return rings(); }
+   int side_of(int t) const { return (t + 1) % 3; }
+   tess_frame frame(int ring, int t) const {
+     int s = side_of(t);
+     tess_frame f = {side(ring + 1, s), side(ring, s)};
+     f.outer.owned = f.outer.segments;
+-    if ((n & 1) && ring + 1 == rings() && t == 0)
++    if ((n() & 1) && ring + 1 == rings() && t == 0)
+       f.inner.owned = 1;
+     if (ring == 0)
+       f.inner.kind |= stitch_transition;
+     return f;
+   }
+   // with an even count the last ring is one triangle: a side, and the last point of the next
+-  bool has_last() const { return !(n & 1); }
+-  tess_frame last_frame() const {
+-    int k = n / 2 - 1;
+-    return {run(tri_2, in, k, k, true, kept(k), 1), run(tri_1, in, k, k + 1, false, kept(k), 2)};
++  bool has_last() const { return !(n() & 1); }
++  int2 last_segments() const { return int2(0, 1); }
++  uchar last_stitch() const { return 0; }
++  bool inside_odd(int) const { return in().odd; }
++  tess_edge last_edge(bool outer) const {
++    int k = n() / 2 - 1;
++    return outer ? run(tri_1, in(), k, k + 1, false, in(), k, 2) : run(tri_2, in(), k, k, true, in(), k, 1);
+   }
+   // its point is side 0's first, its edge's side 1's two
+-  tess_along last_along() const { return {n / 2 - 1, 0, n / 2 - 1, 1}; }
++  tess_along last_along() const { return {n() / 2 - 1, 0, n() / 2 - 1, 1}; }
+   // ring 0's points around it (ring_number), then the inside's ring by ring, 3 (n - 1 - 2k) points each, then the
+   // center one
+   int number(int k, int s, int i) const {
+     if (!k)
+       return ring_number(*this, s, i);
+-    int m = n - 1 - 2 * k, base = ring_number(*this, sides, 0) + 3 * (k - 1) * (n - 1 - k), along = s * m + i;
++    int m = n() - 1 - 2 * k, base = ring_number(*this, sides, 0) + 3 * (k - 1) * (n() - 1 - k), along = s * m + i;
+     return m ? base + (along < 3 * m ? along : along - 3 * m) : base;
+   }
+ };
+ 
+-bool make_patch(thread quad_patch &patch, partitioning p, float in0, float in1, float out0, float out1, float out2, float out3);
+-bool make_patch(thread tri_patch &patch, partitioning p, float in, float out0, float out1, float out2);
++// an isoline patch's lines, two of them a frame
++template <typename Record>
++struct line_patch {
++  enum { sides = 1 };
++  Record r;
++
++  int lines() const { return r->n[0]; }
++  // the segments of line i of pair k (its inner edge has the first), -1 for none
++  int line_segments(int i) const { return i < lines() ? r->n[1] : -1; }
++  int rings() const { return (lines() + 1) / 2; }
++  int side_of(int) const { return 0; }
++  tess_edge line(int i) const {
++    int along = line_segments(i);
++    return along < 0 ? no_edge : run(quad_u, factor_of(r, 1), 0, along, false, factor_of(r, 0), i, along + 1);
++  }
++  tess_frame frame(int pair, int) const { return {line(2 * pair), line(2 * pair + 1)}; }
++  tess_edge last_edge(bool) const { return no_edge; }
++};
++
++template <typename Record>
++int2
++frame_segments(line_patch<Record> patch, int pair) {
++  return pair == no_number ? int2(-1, -1) : int2(patch.line_segments(2 * pair), patch.line_segments(2 * pair + 1));
++}
+ 
+-// a patch's frames, every ring's sides then the last frame, and where frame f's edges run
++// how many frames a patch has (numbered_frame), and where frame f's edges run
+ template <typename Patch>
+ int
+ frame_count(Patch patch) {
+@@ -443,14 +531,12 @@ frame_count(Patch patch) {
+ template <typename Patch>
+ tess_frame
+ nth_frame(Patch patch, int f, thread tess_along &along) {
+-  int ring = f / Patch::sides, t = f % Patch::sides;
+-  if (ring < patch.rings()) {
+-    int s = patch.side_of(t);
++  int ring = f / Patch::sides, s = patch.side_of(f % Patch::sides);
++  if (ring < patch.rings())
+     along = {ring + 1, s, ring, s};
+-    return patch.frame(ring, t);
+-  }
+-  along = patch.last_along();
+-  return patch.last_frame();
++  else
++    along = patch.last_along();
++  return numbered_frame(patch, f);
+ }
+ 
+ // the number of an edge's point i
+@@ -504,129 +590,88 @@ meshlet_of(device const uint *templates, int index) {
+ }
+ 
+ // the points of each side of a patch that a template draws, or 0
++template <typename Record>
+ int
+-template_points(quad_patch patch) {
+-  int n = patch.n[0];
+-  bool odd = patch.in[0].odd, same = patch.n[1] == n && patch.in[1].odd == odd;
++template_points(quad_patch<Record> patch) {
++  int n = patch.n(0);
++  bool odd = factor_of(patch.r, 4).odd, same = patch.n(1) == n && factor_of(patch.r, 5).odd == odd;
+   for (int s = 0; s < 4; s++)
+-    same = same && patch.ring0[s] == n - 1 && patch.out[s].odd == odd;
++    same = same && patch.segments(0, s) == n - 1 && factor_of(patch.r, s).odd == odd;
+   return same ? n : 0;
+ }
+ 
++template <typename Record>
+ int
+-template_points(tri_patch patch) {
+-  int n = patch.n;
++template_points(tri_patch<Record> patch) {
++  int n = patch.n();
+   bool same = true;
+   for (int s = 0; s < 3; s++)
+-    same = same && patch.ring0[s] == n - 1 && patch.out[s].odd == patch.in.odd;
++    same = same && patch.segments(0, s) == n - 1 && factor_of(patch.r, s).odd == patch.in().odd;
+   return same ? n : 0;
+ }
+ 
+ // the inside's points of a patch an interior template may draw, or 0
++template <typename Record>
+ int
+-inside_points(quad_patch patch) {
+-  return patch.n[0] == patch.n[1] && patch.in[0].odd == patch.in[1].odd ? patch.n[0] : 0;
++inside_points(quad_patch<Record> patch) {
++  return patch.n(0) == patch.n(1) && factor_of(patch.r, 4).odd == factor_of(patch.r, 5).odd ? patch.n(0) : 0;
+ }
+ 
++template <typename Record>
+ int
+-inside_points(tri_patch patch) {
+-  return patch.n;
++inside_points(tri_patch<Record> patch) {
++  return patch.n();
+ }
+ 
+-// what a template's patch keeps in the payload, in the place of its first workload: its factors, which place its
+-// points, and its points a side. the patch's group entries are its meshlets, `m | 0xffff << 16` for meshlet m, so
+-// that a group's first and end (first workload and end, from the patch's room) tell the meshlet and the room
+-struct tess_record {
+-  fxp factor[6]; // a quad's edges' and inside's, a triangle's edges' then its inside's in factor[4]
+-  uchar odd;     // a bit for each factor's parity
+-  uchar quad;
+-  uchar n;
+-  uchar interior; // drawn from the interior template of its inside's points (tess_template)
+-  int unused2[5];
+-  int patch_index;
+-};
+-
+-tess_record
+-record_of(quad_patch patch, int patch_index) {
+-  tess_record r = {};
+-  for (int i = 0; i < 4; i++) {
+-    r.factor[i] = patch.out[i].value;
+-    r.odd |= patch.out[i].odd << i;
+-  }
+-  for (int i = 0; i < 2; i++) {
+-    r.factor[4 + i] = patch.in[i].value;
+-    r.odd |= patch.in[i].odd << (4 + i);
+-  }
+-  r.quad = 1;
+-  r.n = patch.n[0];
+-  r.patch_index = patch_index;
+-  return r;
+-}
++using payload_record = object_data const tess_record *;
+ 
+-tess_record
+-record_of(tri_patch patch, int patch_index) {
+-  tess_record r = {};
+-  for (int i = 0; i < 3; i++) {
+-    r.factor[i] = patch.out[i].value;
+-    r.odd |= patch.out[i].odd << i;
+-  }
+-  r.factor[4] = patch.in.value;
+-  r.odd |= patch.in.odd << 4;
+-  r.quad = 0;
+-  r.n = patch.n;
+-  r.patch_index = patch_index;
+-  return r;
++// `data`: the payload's workloads, a word each
++payload_record
++record_at(object_data int *data, int workload_index) {
++  return (payload_record)data - 1 - word_patch(data[workload_index]);
+ }
+ 
+-quad_patch
+-quad_of(tess_record r) {
+-  quad_patch patch;
+-  for (int i = 0; i < 4; i++) {
+-    patch.out[i] = {r.factor[i], bool(r.odd >> i & 1)};
+-    patch.ring0[i] = r.n - 1;
+-  }
+-  for (int i = 0; i < 2; i++) {
+-    patch.in[i] = {r.factor[4 + i], bool(r.odd >> (4 + i) & 1)};
+-    patch.n[i] = r.n;
+-  }
+-  return patch;
++// the workload a word is, with its patch's record
++tess_workload
++workload_of(payload_record record, uint word) {
++  int a = word & 0xff, b = word >> 8 & 0xff;
++  if (record->sides == 4)
++    return workload_of(quad_patch<payload_record>{record}, a, b);
++  if (record->sides == 3)
++    return workload_of(tri_patch<payload_record>{record}, a, b);
++  return workload_of(line_patch<payload_record>{record}, a, b);
+ }
+ 
+-tri_patch
+-tri_of(tess_record r) {
+-  tri_patch patch;
+-  for (int i = 0; i < 3; i++) {
+-    patch.out[i] = {r.factor[i], bool(r.odd >> i & 1)};
+-    patch.ring0[i] = r.n - 1;
+-  }
+-  patch.in = {r.factor[4], bool(r.odd >> 4 & 1)};
+-  patch.n = r.n;
+-  return patch;
++tess_workload
++workload_at(object_data int *data, int workload_index) {
++  return workload_of(record_at(data, workload_index), data[workload_index]);
+ }
+ 
+ // where a template's vertex is: a quad's grid point (a, b), on ring 0 placed by the factor of its edge (u = 0, v = 0,
+ // u = 1, v = 1), inside by the inside factors (quad_patch::number); a triangle's point i of ring k's side s
++template <typename Record>
+ float2
+-template_point(quad_patch patch, uint code) {
+-  int a = code & 0xff, b = code >> 8 & 0xff, last = patch.n[0] - 1;
+-  uint2 uv = a == 0      ? uint2(0, place(patch.out[0], b))
+-             : b == 0    ? uint2(place(patch.out[1], a), 0)
+-             : a == last ? uint2(fxp_one, place(patch.out[2], b))
+-             : b == last ? uint2(place(patch.out[3], a), fxp_one)
+-                         : uint2(place(patch.in[0], a), place(patch.in[1], b));
+-  return float2(uv) / 65536.0f;
++template_point(quad_patch<Record> patch, uint code) {
++  int a = code & 0xff, b = code >> 8 & 0xff, last = patch.n(0) - 1;
++  // the side of ring 0 it is on, or inside
++  int s = a == 0 ? 0 : b == 0 ? 1 : a == last ? 2 : b == last ? 3 : 4;
++  bool along_v = s == 0 || s == 2;
++  fxp at = place(factor_of(patch.r, s), along_v ? b : a);
++  fxp other = s == 4 ? place(factor_of(patch.r, 5), b) : s >= 2 ? fxp_one : 0;
++  return float2(along_v ? uint2(other, at) : uint2(at, other)) / 65536.0f;
+ }
+ 
++template <typename Record>
+ float2
+-template_point(tri_patch patch, uint code) {
++template_point(tri_patch<Record> patch, uint code) {
+   return point(patch.side(code & 0xff, code >> 8 & 0xff), code >> 16);
+ }
+ 
+ // with groups and templates (`out.group_limit`'s bit 31, for a pipeline whose tessellator outputs triangles), a
+-// patch a template draws is its record and its meshlets' groups
++// patch a template draws is its meshlets' groups, `m | 0xffff << 16` for meshlet m, so that a group's first and end
++// (first workload and end, from the patch's room) tell the meshlet and the room
+ //
+-// a patch drawn from an interior template keeps its record in the place of its first workload too, then ring 0's
+-// frames, a workload each, which group as emit groups them, then the meshlets' groups
++// a patch drawn from an interior template has ring 0's frames first, a workload each, which group as emit groups them
+ template <typename Patch>
+ bool
+ emit_template(Patch patch, tess_output out, device const uint *templates) {
+@@ -639,18 +684,15 @@ emit_template(Patch patch, tess_output out, device const uint *templates) {
+   int frames = interior ? Patch::sides : 0;
+   if (interior)
+     t = template_of(templates, quad, inside_points(patch), true);
+-  if (!t.count || t.count > out.capacity || 1 + frames > out.capacity)
++  if (!t.count || frames + t.count > out.capacity)
+     return false;
+-  tess_record record = record_of(patch, out.patch_index);
+-  record.interior = interior;
+-  ((object_data tess_record *)out.workloads)[0] = record;
+-  out.next[0] = 1;
++  patch.r->interior = interior;
+   for (int f = 0; f < frames; f++)
+-    emit(out, patch.frame(0, f), no_frame);
++    emit(patch, out, f, no_number);
+   for (int m = 0; m < t.count; m++) {
+     // a meshlet's group names a workload's place, whose patch is the patch (get_domain_patch_index)
+-    if (m >= 1 + frames)
+-      out.workloads[m].patch_index = out.patch_index;
++    if (m >= frames)
++      out.workloads[m] = workload_word(no_number, no_number, 0, out.patch_index);
+     out.groups[out.next[1]++] = m | 0xffff << 16;
+   }
+   out.next[0] = max(out.next[0], t.count);
+@@ -664,138 +706,174 @@ is_template(int first, int end) {
+ }
+ 
+ tess_meshlet
+-template_meshlet(int first, int end, object_data int *data, device const uint *templates, thread tess_record &record) {
++template_meshlet(int first, int end, payload_record record, device const uint *templates, int sides) {
+   int room = end - 0xffff;
+-  record = ((object_data tess_record *)data)[room];
+-  return meshlet_of(templates, template_of(templates, record.quad, record.n, record.interior).first + first - room);
++  return meshlet_of(templates, template_of(templates, sides == 4, record->n[0], record->interior).first + first - room);
+ }
+ 
++using hull_record = thread tess_record *;
++
++// a patch's record and, where there is room for them, its workloads and groups
++template <typename Patch>
++void
++generate_workload(Patch patch, tess_output out, object_data int *out_record, device const uint *templates) {
++  if (!emit_template(patch, out, templates)) {
++    out.group_limit &= 0x7fffffff;
++    emit_workloads(patch, out);
++  }
++  if (out.capacity)
++    *(object_data tess_record *)out_record = *patch.r;
++}
++
++bool make_quad(thread tess_record &r, partitioning p, float in0, float in1, float out0, float out1, float out2, float out3);
++bool make_triangle(thread tess_record &r, partitioning p, float in, float out0, float out1, float out2);
++
+ void generate_workload_quad(
+-    int patch_index, thread int *out_next, object_data int *out_buffer, int capacity, object_data int *groups,
+-    int group_limit, int partition,
++    int patch_index, thread int *out_next, object_data int *out_record, object_data int *out_buffer, int capacity,
++    object_data int *groups, int group_limit, int partition,
+     float in0, float in1, float out0, float out1, float out2, float out3, device const uint *templates
+ ) asm("mullion.generate_workload.quad");
+ 
+ void
+ generate_workload_quad(
+-    int patch_index, thread int *out_next, object_data int *out_buffer, int capacity, object_data int *groups,
+-    int group_limit, int partition,
++    int patch_index, thread int *out_next, object_data int *out_record, object_data int *out_buffer, int capacity,
++    object_data int *groups, int group_limit, int partition,
+     float in0, float in1, float out0, float out1, float out2, float out3, device const uint *templates
+ ) {
+-  quad_patch patch;
+-  tess_output out = {(object_data tess_workload *)out_buffer, out_next, capacity, patch_index, groups, group_limit};
+-  if (make_patch(patch, partitioning(partition), in0, in1, out0, out1, out2, out3) && !emit_template(patch, out, templates)) {
+-    out.group_limit &= 0x7fffffff;
+-    emit_workloads(patch, out);
+-  }
++  tess_record record;
++  tess_output out = {(object_data uint *)out_buffer, out_next, capacity, patch_index, groups, group_limit};
++  if (make_quad(record, partitioning(partition), in0, in1, out0, out1, out2, out3))
++    generate_workload(quad_patch<hull_record>{&record}, out, out_record, templates);
++}
++
++// factor i of a patch
++void
++keep_factor(thread tess_record &r, int i, tess_factor factor) {
++  r.factor[i] = factor.value;
++  r.odd |= factor.odd << i;
+ }
+ 
+ // a quad patch of these factors, as the hull shader writes them; false if they cull it
+ bool
+-make_patch(thread quad_patch &patch, partitioning p, float in0, float in1, float out0, float out1, float out2, float out3) {
++make_quad(thread tess_record &r, partitioning p, float in0, float in1, float out0, float out1, float out2, float out3) {
+   if (culls(out0) || culls(out1) || culls(out2) || culls(out3))
+     return false;
++  r = {};
++  r.sides = 4;
+   float lower = lowest(p);
+-  patch.out[0] = take(out0, p, lower);
+-  patch.out[1] = take(out1, p, lower);
+-  patch.out[2] = take(out2, p, lower);
+-  patch.out[3] = take(out3, p, lower);
+-  for (int i = 0; i < 4; i++)
+-    patch.ring0[i] = points(patch.out[i]) - 1;
++  tess_factor out[4] = {take(out0, p, lower), take(out1, p, lower), take(out2, p, lower), take(out3, p, lower)};
++  for (int i = 0; i < 4; i++) {
++    keep_factor(r, i, out[i]);
++    r.ring0[i] = points(out[i]) - 1;
++  }
+   // fractional odd: one factor above 1 puts a frame inside the patch (D3D11.3 11.7.11.3). a factor is above 1 if
+   // its fixed point value is
+   float epsilon = 1.0f / 65536.0f, one = 1 + epsilon / 2;
+   if (p == partitioning::fractional_odd && (above(out0, one) || above(out1, one) || above(out2, one) ||
+                                             above(out3, one) || above(in0, one) || above(in1, one)))
+     lower = 1 + epsilon;
+-  patch.in[0] = take(in0, p, lower);
+-  patch.in[1] = take(in1, p, lower);
++  tess_factor in[2] = {take(in0, p, lower), take(in1, p, lower)};
+   // a patch whose factors are all 1 is its four corners
+   bool ones = p != partitioning::fractional_even;
+   for (int i = 0; i < 4; i++)
+-    ones = ones && patch.out[i].value == fxp_one;
++    ones = ones && out[i].value == fxp_one;
+   for (int i = 0; i < 2; i++)
+-    ones = ones && patch.in[i].value == fxp_one;
++    ones = ones && in[i].value == fxp_one;
+   for (int i = 0; i < 2; i++) {
+     // a whole inside factor of 1 beside larger ones is cut as 2
+-    if (!ones && patch.in[i].value == fxp_one)
+-      patch.in[i].odd = false;
+-    patch.n[i] = points(patch.in[i]);
++    if (!ones && in[i].value == fxp_one)
++      in[i].odd = false;
++    keep_factor(r, 4 + i, in[i]);
++    r.n[i] = points(in[i]);
+   }
+   return true;
+ }
+ 
+ void generate_workload_triangle(
+-    int patch_index, thread int *out_next, object_data int *out_buffer, int capacity, object_data int *groups,
+-    int group_limit, int partition,
++    int patch_index, thread int *out_next, object_data int *out_record, object_data int *out_buffer, int capacity,
++    object_data int *groups, int group_limit, int partition,
+     float in, float out0, float out1, float out2, device const uint *templates
+ ) asm("mullion.generate_workload.triangle");
+ 
+ void
+ generate_workload_triangle(
+-    int patch_index, thread int *out_next, object_data int *out_buffer, int capacity, object_data int *groups,
+-    int group_limit, int partition,
++    int patch_index, thread int *out_next, object_data int *out_record, object_data int *out_buffer, int capacity,
++    object_data int *groups, int group_limit, int partition,
+     float in, float out0, float out1, float out2, device const uint *templates
+ ) {
+-  tri_patch patch;
+-  tess_output out = {(object_data tess_workload *)out_buffer, out_next, capacity, patch_index, groups, group_limit};
+-  if (make_patch(patch, partitioning(partition), in, out0, out1, out2) && !emit_template(patch, out, templates)) {
+-    out.group_limit &= 0x7fffffff;
+-    emit_workloads(patch, out);
+-  }
++  tess_record record;
++  tess_output out = {(object_data uint *)out_buffer, out_next, capacity, patch_index, groups, group_limit};
++  if (make_triangle(record, partitioning(partition), in, out0, out1, out2))
++    generate_workload(tri_patch<hull_record>{&record}, out, out_record, templates);
+ }
+ 
+ // a triangle patch of these factors; false if they cull it. a patch whose factors are all 1 is its three corners: two
+ // points across, which make it one triangle (last_frame)
+ bool
+-make_patch(thread tri_patch &patch, partitioning p, float in, float out0, float out1, float out2) {
++make_triangle(thread tess_record &r, partitioning p, float in, float out0, float out1, float out2) {
+   if (culls(out0) || culls(out1) || culls(out2))
+     return false;
++  r = {};
++  r.sides = 3;
+   float lower = lowest(p);
+-  patch.out[0] = take(out0, p, lower);
+-  patch.out[1] = take(out1, p, lower);
+-  patch.out[2] = take(out2, p, lower);
+-  for (int i = 0; i < 3; i++)
+-    patch.ring0[i] = points(patch.out[i]) - 1;
++  tess_factor out[3] = {take(out0, p, lower), take(out1, p, lower), take(out2, p, lower)};
++  for (int i = 0; i < 3; i++) {
++    keep_factor(r, i, out[i]);
++    r.ring0[i] = points(out[i]) - 1;
++  }
+   float epsilon = 1.0f / 65536.0f, one = 1 + epsilon / 2;
+   if (p == partitioning::fractional_odd && (above(out0, one) || above(out1, one) || above(out2, one)))
+     lower = 1 + epsilon;
+-  patch.in = take(in, p, lower);
+-  bool ones = p != partitioning::fractional_even && patch.in.value == fxp_one;
++  tess_factor inside = take(in, p, lower);
++  bool ones = p != partitioning::fractional_even && inside.value == fxp_one;
+   for (int i = 0; i < 3; i++)
+-    ones = ones && patch.out[i].value == fxp_one;
+-  if (!ones && patch.in.value == fxp_one)
+-    patch.in.odd = false;
+-  patch.n = points(patch.in);
++    ones = ones && out[i].value == fxp_one;
++  if (!ones && inside.value == fxp_one)
++    inside.odd = false;
++  keep_factor(r, 4, inside);
++  r.n[0] = points(inside);
+   return true;
+ }
+ 
+ void generate_workload_isoline(
+-    int patch_index, thread int *out_next, object_data int *out_buffer, int capacity, object_data int *groups,
+-    int group_limit, int partition,
++    int patch_index, thread int *out_next, object_data int *out_record, object_data int *out_buffer, int capacity,
++    object_data int *groups, int group_limit, int partition,
+     float density, float detail, device const uint *templates
+ ) asm("mullion.generate_workload.isoline");
+ 
+ void
+ generate_workload_isoline(
+-    int patch_index, thread int *out_next, object_data int *out_buffer, int capacity, object_data int *groups,
+-    int group_limit, int partition,
++    int patch_index, thread int *out_next, object_data int *out_record, object_data int *out_buffer, int capacity,
++    object_data int *groups, int group_limit, int partition,
+     float density, float detail, device const uint *templates
+ ) {
+   if (culls(density) || culls(detail))
+     return;
+-  tess_output out = {(object_data tess_workload *)out_buffer, out_next, capacity, patch_index, groups, group_limit};
++  tess_output out = {(object_data uint *)out_buffer, out_next, capacity, patch_index, groups, group_limit};
+   partitioning p = partitioning(partition);
+   // the lines' count is whole whatever the partitioning, and no line is at v = 1 (D3D11.3 11.6)
+-  tess_factor across = take(density, partitioning::integer, 1);
+-  tess_factor along = take(detail, p, lowest(p));
+-  int lines = points(across) - 1, last = points(along) - 1;
+-  for (int line = 0; line < lines; line += 2) {
+-    tess_frame pair = {run(quad_u, along, 0, last, false, place(across, line), last + 1), no_edge};
+-    if (line + 1 < lines)
+-      pair.outer = run(quad_u, along, 0, last, false, place(across, line + 1), last + 1);
+-    emit(out, pair, no_frame);
+-  }
++  tess_factor across = take(density, partitioning::integer, 1), along = take(detail, p, lowest(p));
++  tess_record record = {};
++  record.sides = 1;
++  keep_factor(record, 0, across);
++  keep_factor(record, 1, along);
++  record.n[0] = points(across) - 1;
++  record.n[1] = points(along) - 1;
++  line_patch<hull_record> patch = {&record};
++  for (int pair = 0; pair < patch.rings(); pair++)
++    emit(patch, out, pair, no_number);
++  if (capacity)
++    *(object_data tess_record *)out_record = record;
++}
++
++// the coordinate that an edge's points all have. a triangle's rings are two thirds as far from its sides as their
++// points are along its inside factor's partition
++fxp
++kept_of(tess_edge edge) {
++  if (!edge.across.value)
++    return edge.kept ? fxp_one : 0;
++  fxp at = place(edge.across, edge.kept);
++  return (edge.kind & edge_kind_mask) >= tri_0 ? (at * fxp_two_thirds + fxp_half) >> 16 : at;
+ }
+ 
+ float2
+@@ -812,12 +890,12 @@ point(tess_edge edge, int i) {
+       q = p.points - 1 - q;
+     kind = tri_0 + (kind - tri_0 + 1) % 3;
+   }
+-  fxp at = place(p, odd, q), along = at - (edge.kept + 1) / 2;
+-  uint2 uv = kind == quad_u   ? uint2(at, edge.kept)
+-             : kind == quad_v ? uint2(edge.kept, at)
+-             : kind == tri_0  ? uint2(edge.kept, along)
+-             : kind == tri_1  ? uint2(along, edge.kept)
+-                              : uint2(along, fxp_one - along - edge.kept);
++  fxp at = place(p, odd, q), kept = kept_of(edge), along = at - (kept + 1) / 2;
++  uint2 uv = kind == quad_u   ? uint2(at, kept)
++             : kind == quad_v ? uint2(kept, at)
++             : kind == tri_0  ? uint2(kept, along)
++             : kind == tri_1  ? uint2(along, kept)
++                              : uint2(along, fxp_one - along - kept);
+   return float2(uv) / 65536.0f;
+ }
+ 
+@@ -825,7 +903,7 @@ int get_domain_patch_index(int workload_index, object_data int *data) asm("mulli
+ 
+ int
+ get_domain_patch_index(int workload_index, object_data int *data) {
+-  return ((object_data tess_workload *)data)[workload_index].patch_index;
++  return word_patch(data[workload_index]);
+ }
+ 
+ struct domain_location {
+@@ -836,7 +914,7 @@ struct domain_location {
+ 
+ // the workload's vertices are its edges' points, in order
+ domain_location
+-workload_vertex(object_data tess_workload &workload, int index) {
++workload_vertex(tess_workload workload, int index) {
+   domain_location ret{float2(0), false, false};
+   for (int e = 0; e < 4; e++) {
+     tess_edge edge = workload.edge[e];
+@@ -857,7 +935,7 @@ domain_location
+ get_domain_location(int workload_index, int thread_index, object_data int *data) {
+   simdgroup_barrier(mem_flags::mem_none);
+ 
+-  domain_location ret = workload_vertex(((object_data tess_workload *)data)[workload_index], thread_index);
++  domain_location ret = workload_vertex(workload_at(data, workload_index), thread_index);
+ 
+   simdgroup_barrier(mem_flags::mem_none);
+   ret.iterate = simd_all(ret.active);
+@@ -888,50 +966,49 @@ cull(Mesh mesh, threadgroup uint *behind, short primitive, short a, short b, sho
+ // each steps along one edge, an outer step taking the outer edge's next segment and the inner edge's point, an inner
+ // step the inner edge's next segment and the outer edge's point. all are clockwise
+ struct tess_zip {
+-  tess_edge inner, outer;
++  short inner, outer; // the edges' segments
++  uchar kind;         // the inner edge's: how the triangles join the edges, and its factor's parity
++  bool outer_odd;     // the outer edge's factor's
+   short slot, i, o;
+   // the edges' containing ruler epoch (D3D11.3 11.7.5); the inner edge omits two end segments (11.7.6.2)
+-  int places = inner.kind & stitch_transition
+-                   ? 1 << (clz(0u) - clz(uint(max((inner.segments + 2) / 2, outer.segments / 2) - 1)))
+-                   : 0;
++  int places = kind & stitch_transition ? 1 << (clz(0u) - clz(uint(max((inner + 2) / 2, outer / 2) - 1))) : 0;
+ 
+   int slots() const {
+-    return inner.kind & stitch_transition ? 4 * places + 2 : 2 * inner.segments + (inner.kind & stitch_strip ? 0 : 2);
++    return kind & stitch_transition ? 4 * places + 2 : 2 * inner + (kind & stitch_strip ? 0 : 2);
+   }
+   // what slot `at` is: 1 an inner step, 2 an outer step, 0 none
+   int step(int at) const {
+-    if (inner.kind & stitch_transition) {
++    if (kind & stitch_transition) {
+       // from each end to the middle, a step along an edge at every place where it has a point, the outer edge first
+       // seen from the middle; in the middle what the edges' parities leave
+       int middle = at - 2 * places;
+       if (middle == 0 || middle == 1) {
+-        bool in_odd = inner.kind & edge_odd, out_odd = outer.kind & edge_odd;
++        bool in_odd = kind & edge_odd, out_odd = outer_odd;
+         return in_odd && out_odd ? 1 + middle : middle ? 0 : in_odd ? 1 : out_odd ? 2 : 0;
+       }
+       int mirrored = middle < 0 ? at : 4 * places + 1 - at, place = mirrored / 2;
+       int introduced = place ? (places + place) >> (ctz(place) + 1) : 0;
+-      return mirrored & 1 ? (introduced < outer.segments / 2 ? 2 : 0)
+-                          : (place && introduced < (inner.segments + 2) / 2 ? 1 : 0);
++      return mirrored & 1 ? (introduced < outer / 2 ? 2 : 0)
++                          : (place && introduced < (inner + 2) / 2 ? 1 : 0);
+     }
+-    int segments = inner.segments;
+     // a row of quads, each cut from the inner edge's point to the outer edge's next
+-    if (inner.kind & stitch_strip)
+-      return (at & 1) != ((inner.kind & stitch_turned) && at / 2 == (segments + 1) / 2 - 1) ? 1 : 2;
++    if (kind & stitch_strip)
++      return (at & 1) != ((kind & stitch_turned) && at / 2 == (inner + 1) / 2 - 1) ? 1 : 2;
+     // a triangle at each end, and between them quads cut towards the nearer end
+-    if (at == 0 || at == 2 * segments + 1)
++    if (at == 0 || at == 2 * inner + 1)
+       return 2;
+-    return ((at - 1) & 1) == ((at - 1) / 2 < (segments + 1) / 2) ? 2 : 1;
++    return ((at - 1) & 1) == ((at - 1) / 2 < (inner + 1) / 2) ? 2 : 1;
+   }
+   // the next triangle, as vertices of the workload, where the edges' first points are `base_inner` and `base_outer`
+   bool next(thread short3 &triangle, short base_inner, short base_outer) {
+     while (slot < slots()) {
+       int kind = step(slot++);
+-      if (kind == 1 && i < inner.segments) {
++      if (kind == 1 && i < inner) {
+         triangle = short3(base_inner + i, base_outer + o, base_inner + i + 1);
+         i++;
+         return true;
+       }
+-      if (kind == 2 && o < outer.segments) {
++      if (kind == 2 && o < outer) {
+         triangle = short3(base_outer + o, base_outer + o + 1, base_inner + i);
+         o++;
+         return true;
+@@ -942,27 +1019,44 @@ struct tess_zip {
+   // whether every slot is a step, as when the inner edge has two segments fewer (a ring's side between two of the inside
+   // factor's) or as many (a strip): triangle t is then the one of slot t
+   bool direct() const {
+-    return !(inner.kind & stitch_transition) && outer.segments == inner.segments + (inner.kind & stitch_strip ? 0 : 2);
++    return !(kind & stitch_transition) && outer == inner + (kind & stitch_strip ? 0 : 2);
+   }
+   // of a direct zip, triangle t. after the first slot (none in a strip), each pair of slots steps along both edges, the
+   // inner edge first where it is turned: in the half nearer the start, or a strip's turned quad
+   short3 triangle(int t, short base_inner, short base_outer) const {
+-    bool strip = inner.kind & stitch_strip;
++    bool strip = kind & stitch_strip;
+     int a = t - !strip, p = a >> 1, e = a & 1;
+-    bool turn = strip ? (inner.kind & stitch_turned) && p == (inner.segments + 1) / 2 - 1 : p < (inner.segments + 1) / 2;
++    bool turn = strip ? (kind & stitch_turned) && p == (inner + 1) / 2 - 1 : p < (inner + 1) / 2;
+     int i = p + (turn && e), o = p + !strip + (!turn && e);
+     return e != turn ? short3(base_inner + i, base_outer + o, base_inner + i + 1)
+                      : short3(base_outer + o, base_outer + o + 1, base_inner + i);
+   }
+ };
+ 
++tess_zip
++zip_of(tess_edge inner, tess_edge outer) {
++  return {inner.segments, outer.segments, inner.kind, bool(outer.kind & edge_odd), 0, 0, 0};
++}
++
++// frame f's, without its edges
++template <typename Patch>
++tess_zip
++zip_of(Patch patch, int f) {
++  int2 segments = frame_segments(patch, f);
++  int kind = f < patch.rings() * Patch::sides ? 0 : patch.last_stitch(), s = patch.side_of(f % Patch::sides);
++  bool transition = f < Patch::sides && patch.rings();
++  if (transition)
++    kind = stitch_transition | (patch.inside_odd(s) ? edge_odd : 0);
++  return {short(segments.x), short(segments.y), uchar(kind), transition && factor_of(patch.r, s).odd, 0, 0, 0};
++}
++
+ // the workload's triangle `n`, numbered as its frames' zips make them; false past the last
+ bool
+-workload_triangle(object_data tess_workload &workload, int n, thread short3 &triangle) {
++workload_triangle(tess_workload workload, int n, thread short3 &triangle) {
+   short base = 0;
+   for (int frame = 0; frame < 4 && workload.edge[frame].segments >= 0; frame += 2) {
+-    tess_zip zip = {workload.edge[frame], workload.edge[frame + 1], 0, 0, 0};
+-    short inner = zip.inner.segments, outer = zip.outer.segments;
++    tess_zip zip = zip_of(workload.edge[frame], workload.edge[frame + 1]);
++    short inner = zip.inner, outer = zip.outer;
+     while (zip.next(triangle, base, base + inner + 1))
+       if (n-- == 0)
+         return true;
+@@ -973,11 +1067,11 @@ workload_triangle(object_data tess_workload &workload, int n, thread short3 &tri
+ 
+ void
+ generate_triangles(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind, short ccw_xor) {
+-  object_data tess_workload &workload = ((object_data tess_workload *)data)[workload_index];
++  tess_workload workload = workload_at(data, workload_index);
+   short primitives = 0, base = 0;
+   for (int frame = 0; frame < 4 && workload.edge[frame].segments >= 0; frame += 2) {
+-    tess_zip zip = {workload.edge[frame], workload.edge[frame + 1], 0, 0, 0};
+-    short inner = zip.inner.segments, outer = zip.outer.segments;
++    tess_zip zip = zip_of(workload.edge[frame], workload.edge[frame + 1]);
++    short inner = zip.inner, outer = zip.outer;
+     for (short3 triangle(0, 0, 0); zip.next(triangle, base, base + inner + 1); primitives++) {
+       mesh.set_index(primitives * 3, triangle[0]);
+       mesh.set_index(primitives * 3 + (1 ^ ccw_xor), triangle[1]);
+@@ -1013,7 +1107,7 @@ void generatePrimitiveLine(int workload_index, object_data int *data, Mesh mesh,
+ 
+ void
+ generatePrimitiveLine(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) {
+-  object_data tess_workload &workload = ((object_data tess_workload *)data)[workload_index];
++  tess_workload workload = workload_at(data, workload_index);
+   short primitives = 0, base = 0;
+   for (int e = 0; e < 4; e++) {
+     short segments = workload.edge[e].segments;
+@@ -1033,7 +1127,7 @@ void generatePrimitivePoint(int workload_index, object_data int *data, Mesh mesh
+ 
+ void
+ generatePrimitivePoint(int workload_index, object_data int *data, Mesh mesh, threadgroup uint *behind) {
+-  object_data tess_workload &workload = ((object_data tess_workload *)data)[workload_index];
++  tess_workload workload = workload_at(data, workload_index);
+   short primitives = 0, base = 0;
+   // a patch's points are output once (D3D11.3 11.7.14): a workload outputs the ones that are its own
+   for (int e = 0; e < 4; e++) {
+@@ -1046,117 +1140,145 @@ generatePrimitivePoint(int workload_index, object_data int *data, Mesh mesh, thr
+   mesh.set_primitive_count(primitives);
+ }
+ 
+-// a group of workloads, `first` to `end`, which one mesh threadgroup makes: their vertices are their edges' points, one
+-// workload's after another, but for an edge that is one of the workload's before (shared_edges), whose points it
+-// takes from it. so are their primitives
++// a group of workloads, `first` to `end`, all of one patch, which one mesh threadgroup makes: their vertices are their
++// edges' points, one workload's after another, but for an edge that is one of the workload's before (word_shared; none
++// of the group's first), whose points it takes from it. so are their primitives. `sides` are the patch's
++// (tess_record::sides), which the pipeline knows
+ 
+-// where a workload's edges' points start among the group's vertices, from where those of the workload before start;
+-// `vertices` counts the group's
+-void
+-place_edges(object_data tess_workload *workloads, int first, int w, thread int *base, thread int &vertices) {
+-  int shared = w > first ? shared_edges(workloads[w - 1], workloads[w]) : 0, outer = base[0], inner = base[3];
+-  for (int e = 0; e < 4; e++) {
+-    if (shared >> e & 1) {
+-      base[e] = e == 1 ? outer : inner;
+-      continue;
+-    }
+-    base[e] = vertices;
+-    vertices += workloads[w].edge[e].segments + 1;
+-  }
++// the points of its own of each of a workload's edges
++template <typename Patch>
++int4
++own_points(Patch patch, uint word, int shared) {
++  int2 first = frame_segments(patch, word & 0xff), second = frame_segments(patch, word >> 8 & 0xff);
++  return int4(first.x + 1, shared & 2 ? 0 : first.y + 1, shared & 4 ? 0 : second.x + 1, second.y + 1);
+ }
+ 
+-// the group's workload of SIMD lane `lane`: where its own edges' points start among the group's vertices
+-// (place_edges), the first being where all its own start; an edge it shares with the one before has none of its own and
+-// starts with a later edge or before the first; past the group's last workload, all are the group's vertex count
+-int4 get_group_layout(int first, int end, int lane, object_data int *data, device const uint *templates) asm(
++int4
++own_points(payload_record record, uint word, int shared, int sides) {
++  return sides == 4   ? own_points(quad_patch<payload_record>{record}, word, shared)
++         : sides == 3 ? own_points(tri_patch<payload_record>{record}, word, shared)
++                      : own_points(line_patch<payload_record>{record}, word, shared);
++}
++
++// where a workload's edges' points start among the group's vertices, `own` being those of its own and `before` where the
++// edges of the workload before start; `vertices` counts the group's
++int4
++place_edges(int4 own, int shared, int4 before, thread int &vertices) {
++  int second = vertices + own.x, third = second + own.y, fourth = third + own.z;
++  int4 base = int4(vertices, shared & 2 ? before.x : second, shared & 4 ? before.w : third, fourth);
++  vertices = fourth + own.w;
++  return base;
++}
++
++// the group's workload of SIMD lane `lane`: where its own edges' points start among the group's vertices, an edge that
++// has none starting where the next one does; past the group's last workload, all are the group's vertex count
++int4 get_group_layout(int first, int end, int lane, object_data int *data, device const uint *templates, int sides) asm(
+     "mullion.get_group_layout"
+ );
+ 
+ int4
+-get_group_layout(int first, int end, int lane, object_data int *data, device const uint *templates) {
++get_group_layout(int first, int end, int lane, object_data int *data, device const uint *templates, int sides) {
++  payload_record record = record_at(data, first);
+   // a template's meshlet's vertices are its own
+   if (is_template(first, end)) {
+-    tess_record record;
+-    int count = template_meshlet(first, end, data, templates, record).vertex_count;
++    int count = template_meshlet(first, end, record, templates, sides).vertex_count;
+     return int4(count, count, count, count);
+   }
+-  object_data tess_workload *workloads = (object_data tess_workload *)data;
+   int w = first + lane;
+ #if defined(__METAL_VERSION__)
+   // a lane's own points follow those of the lanes before
+-  bool mine = w < end;
+-  tess_workload workload = workloads[mine ? w : first];
+-  int shared = mine && w > first ? shared_edges(workloads[w - 1], workload) : 0, size[4];
+-  for (int e = 0; e < 4; e++)
+-    size[e] = mine && !(shared >> e & 1) ? workload.edge[e].segments + 1 : 0;
+-  int start = simd_prefix_exclusive_sum(size[0] + size[1] + size[2] + size[3]);
+-  return int4(start, start + size[0], start + size[0] + size[1], start + size[0] + size[1] + size[2]);
++  int4 own = 0;
++  if (w < end) {
++    uint word = data[w];
++    own = own_points(record, word, w > first ? word_shared(word) : 0, sides);
++  }
++  int start = simd_prefix_exclusive_sum(own.x + own.y + own.z + own.w);
++  return int4(start, start + own.x, start + own.x + own.y, start + own.x + own.y + own.z);
+ #else
+-  // the host has one thread, which lays out the workloads before
+-  int base[4] = {0, 0, 0, 0}, vertices = 0;
++  // the host has one thread, which counts those of the workloads before
++  int start = 0;
+   for (int k = first; k < end; k++) {
+-    place_edges(workloads, first, k, base, vertices);
++    int4 own = own_points(record, data[k], k > first ? word_shared(data[k]) : 0, sides);
+     if (k == w)
+-      return int4(base[0], base[1], base[2], base[3]);
++      return int4(start, start + own.x, start + own.x + own.y, start + own.x + own.y + own.z);
++    start += own.x + own.y + own.z + own.w;
+   }
+-  return int4(vertices, vertices, vertices, vertices);
++  return int4(start, start, start, start);
+ #endif
+ }
+ 
+ // lane `lane`'s layout
+ int4
+-group_lane(int4 layout, int lane, int first, int end, object_data int *data) {
++group_lane(int4 layout, int lane, int first, int end, object_data int *data, int sides) {
+ #if defined(__METAL_VERSION__)
+   return simd_shuffle(layout, ushort(lane));
+ #else
+-  return get_group_layout(first, end, lane, data, nullptr);
++  return get_group_layout(first, end, lane, data, nullptr, sides);
+ #endif
+ }
+ 
++// edge `e` of the workload a word is (tess_workload::edge), alone, for its points: how the frame's triangles join it to the
++// other is not asked of it
++template <typename Patch>
++tess_edge
++edge_of(Patch patch, uint word, int e) {
++  int f = e < 2 ? word & 0xff : word >> 8 & 0xff, ring = f / Patch::sides;
++  return ring < patch.rings() ? patch.side(ring + !(e & 1), patch.side_of(f % Patch::sides)) : patch.last_edge(e & 1);
++}
++
++template <typename Record>
++tess_edge
++edge_of(line_patch<Record> patch, uint word, int e) {
++  return patch.line(2 * (word & 0xff) + (e & 1));
++}
++
+ // the group's vertex `thread_index`, `layout` being the thread's lane's (get_group_layout)
+ domain_location get_group_location(
+-    int first, int end, int thread_index, int4 layout, object_data int *data, device const uint *templates
++    int first, int end, int thread_index, int4 layout, object_data int *data, device const uint *templates, int sides
+ ) asm("mullion.get_group_location");
+ 
+ domain_location
+-get_group_location(int first, int end, int thread_index, int4 layout, object_data int *data, device const uint *templates) {
++get_group_location(
++    int first, int end, int thread_index, int4 layout, object_data int *data, device const uint *templates, int sides
++) {
+   simdgroup_barrier(mem_flags::mem_none);
++  payload_record record = record_at(data, first);
++  domain_location ret{float2(0), false, false};
+   if (is_template(first, end)) {
+-    tess_record record;
+-    tess_meshlet meshlet = template_meshlet(first, end, data, templates, record);
+-    domain_location ret{float2(0), uint(thread_index) < meshlet.vertex_count, false};
++    tess_meshlet meshlet = template_meshlet(first, end, record, templates, sides);
++    ret.active = uint(thread_index) < meshlet.vertex_count;
+     if (ret.active) {
+       uint code = templates[meshlet.vertices + thread_index];
+-      ret.uv = record.quad ? template_point(quad_of(record), code) : template_point(tri_of(record), code);
++      ret.uv = sides == 4 ? template_point(quad_patch<payload_record>{record}, code)
++                          : template_point(tri_patch<payload_record>{record}, code);
+     }
+     simdgroup_barrier(mem_flags::mem_none);
+     ret.iterate = simd_all(ret.active);
+     return ret;
+   }
+ 
+-  object_data tess_workload *workloads = (object_data tess_workload *)data;
+   int count = end - first;
+-  domain_location ret{float2(0), thread_index < group_lane(layout, 31, first, end, data).x, false};
++  ret.active = thread_index < group_lane(layout, 31, first, end, data, sides).x;
+   // the workload whose own points the vertex is among: the last that starts at or before it
+   int k = 0;
+   for (int step = 16; step; step >>= 1) {
+-    int start = group_lane(layout, min(k + step, 31), first, end, data).x;
++    int start = group_lane(layout, min(k + step, 31), first, end, data, sides).x;
+     if (k + step < count && start <= thread_index)
+       k += step;
+   }
+-  int4 base = group_lane(layout, k, first, end, data);
+-  tess_workload workload = workloads[first + k];
+-  // an edge of its own: the last whose points the vertex is among, as a shared edge starts with a later one or before
+-  // the workload's own points
+-  tess_edge edge = no_edge;
+-  int at = 0;
+-  for (int e = 0; e < 4; e++)
+-    if (thread_index >= base[e] && thread_index <= base[e] + workload.edge[e].segments) {
+-      edge = workload.edge[e];
+-      at = thread_index - base[e];
+-    }
+-  if (ret.active)
+-    ret.uv = point(edge, at);
++  // and its edge likewise
++  int4 base = group_lane(layout, k, first, end, data, sides);
++  int e = (thread_index >= base.y) + (thread_index >= base.z) + (thread_index >= base.w);
++  int at = thread_index - (e == 0 ? base.x : e == 1 ? base.y : e == 2 ? base.z : base.w);
++  if (ret.active) {
++    uint word = data[first + k];
++    ret.uv = point(
++        sides == 4   ? edge_of(quad_patch<payload_record>{record}, word, e)
++        : sides == 3 ? edge_of(tri_patch<payload_record>{record}, word, e)
++                     : edge_of(line_patch<payload_record>{record}, word, e),
++        at
++    );
++  }
+ 
+   simdgroup_barrier(mem_flags::mem_none);
+   ret.iterate = simd_all(ret.active);
+@@ -1195,40 +1317,54 @@ put_triangle(Mesh mesh, threadgroup uint *behind, int n, short3 triangle, short
+   cull(mesh, behind, n, triangle[0], triangle[1], triangle[2]);
+ }
+ 
+-// a workload's triangles, from primitive `primitives` of the mesh on, its edges' points starting at `base`; returns
+-// where they end
++// a frame's triangles, from primitive `primitives` of the mesh on, its edges' points starting at `base_inner` and
++// `base_outer`; returns where they end
+ int
+-group_triangles(
+-    object_data tess_workload &workload, thread int *base, int primitives, Mesh mesh, threadgroup uint *behind,
+-    short ccw_xor, int lane
++frame_triangles(
++    tess_zip zip, int base_inner, int base_outer, int primitives, Mesh mesh, threadgroup uint *behind, short ccw_xor,
++    int lane
+ ) {
+   uint below = (1u << lane) - 1;
+-  for (int frame = 0; frame < 4 && workload.edge[frame].segments >= 0; frame += 2) {
+-    tess_zip zip = {workload.edge[frame], workload.edge[frame + 1], 0, 0, 0};
+-    int inner = zip.inner.segments, outer = zip.outer.segments, slots = zip.slots();
+-    int base_inner = base[frame], base_outer = base[frame + 1];
+-    if (zip.direct()) {
+-      for (int t = lane; t < inner + outer; t += 32)
+-        put_triangle(mesh, behind, primitives + t, zip.triangle(t, base_inner, base_outer), ccw_xor);
+-      primitives += inner + outer;
+-      continue;
+-    }
+-    // the inner and outer steps of the slots before the chunk
+-    int inner_steps = 0, outer_steps = 0;
+-    for (int chunk = 0; chunk < slots; chunk += 32) {
+-      uint2 kinds = zip_kinds(zip, slots, chunk, lane);
+-      int i = inner_steps + popcount(kinds.x & below), o = outer_steps + popcount(kinds.y & below);
+-      int taken_i = min(i, inner), taken_o = min(o, outer);
+-      bool step_inner = (kinds.x >> lane & 1) && i < inner, step_outer = (kinds.y >> lane & 1) && o < outer;
+-      if (step_inner || step_outer) {
+-        short3 triangle = step_inner ? short3(base_inner + i, base_outer + taken_o, base_inner + i + 1)
+-                                     : short3(base_outer + o, base_outer + o + 1, base_inner + taken_i);
+-        put_triangle(mesh, behind, primitives + taken_i + taken_o, triangle, ccw_xor);
+-      }
+-      inner_steps += popcount(kinds.x);
+-      outer_steps += popcount(kinds.y);
++  int inner = zip.inner, outer = zip.outer, slots = zip.slots();
++  if (zip.direct()) {
++    for (int t = lane; t < inner + outer; t += 32)
++      put_triangle(mesh, behind, primitives + t, zip.triangle(t, base_inner, base_outer), ccw_xor);
++    return primitives + inner + outer;
++  }
++  // the inner and outer steps of the slots before the chunk
++  int inner_steps = 0, outer_steps = 0;
++  for (int chunk = 0; chunk < slots; chunk += 32) {
++    uint2 kinds = zip_kinds(zip, slots, chunk, lane);
++    int i = inner_steps + popcount(kinds.x & below), o = outer_steps + popcount(kinds.y & below);
++    int taken_i = min(i, inner), taken_o = min(o, outer);
++    bool step_inner = (kinds.x >> lane & 1) && i < inner, step_outer = (kinds.y >> lane & 1) && o < outer;
++    if (step_inner || step_outer) {
++      short3 triangle = step_inner ? short3(base_inner + i, base_outer + taken_o, base_inner + i + 1)
++                                   : short3(base_outer + o, base_outer + o + 1, base_inner + taken_i);
++      put_triangle(mesh, behind, primitives + taken_i + taken_o, triangle, ccw_xor);
+     }
+-    primitives += min(inner_steps, inner) + min(outer_steps, outer);
++    inner_steps += popcount(kinds.x);
++    outer_steps += popcount(kinds.y);
++  }
++  return primitives + min(inner_steps, inner) + min(outer_steps, outer);
++}
++
++// the triangles of a group's workloads; returns how many
++template <typename Patch>
++int
++group_triangles(
++    Patch patch, int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, short ccw_xor, int lane
++) {
++  int primitives = 0, vertices = 0;
++  int4 base = int4(0, 0, 0, 0);
++  for (int w = first; w < end; w++) {
++    uint word = data[w];
++    int shared = w > first ? word_shared(word) : 0;
++    base = place_edges(own_points(patch, word, shared), shared, base, vertices);
++    primitives = frame_triangles(zip_of(patch, word & 0xff), base.x, base.y, primitives, mesh, behind, ccw_xor, lane);
++    int second = word >> 8 & 0xff;
++    if (second != no_number)
++      primitives = frame_triangles(zip_of(patch, second), base.z, base.w, primitives, mesh, behind, ccw_xor, lane);
+   }
+   return primitives;
+ }
+@@ -1236,9 +1372,8 @@ group_triangles(
+ // lines and points: a primitive's edge is the one its number falls in, counting each edge's segments or the points
+ // that are the workload's own
+ int
+-group_runs(
+-    object_data tess_workload &workload, thread int *base, int primitives, Mesh mesh, threadgroup uint *behind,
+-    int vertices, int lane
++workload_runs(
++    tess_workload workload, int4 base, int primitives, Mesh mesh, threadgroup uint *behind, int vertices, int lane
+ ) {
+   for (int e = 0; e < 4; e++) {
+     int segments = workload.edge[e].segments, count = vertices == 2 ? segments : workload.edge[e].owned;
+@@ -1258,74 +1393,85 @@ group_runs(
+ void
+ generate_group(
+     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int vertices, int lane,
+-    device const uint *templates
++    device const uint *templates, int sides
+ ) {
+-  // a template's meshlet's triangles, as they are
++  payload_record record = record_at(data, first);
++  short ccw_xor = vertices == 3 ? 0 : 3;
++  int primitives = 0;
+   if (is_template(first, end)) {
+-    tess_record record;
+-    tess_meshlet meshlet = template_meshlet(first, end, data, templates, record);
++    // a template's meshlet's triangles, as they are
++    tess_meshlet meshlet = template_meshlet(first, end, record, templates, sides);
++    primitives = meshlet.triangle_count;
+     for (uint t = lane; t < meshlet.triangle_count; t += 32) {
+       uint word = templates[meshlet.triangles + t];
+-      put_triangle(mesh, behind, t, short3(word & 0xff, word >> 8 & 0xff, word >> 16 & 0xff), vertices == 3 ? 0 : 3);
++      put_triangle(mesh, behind, t, short3(word & 0xff, word >> 8 & 0xff, word >> 16 & 0xff), ccw_xor);
++    }
++  } else if (vertices == 3 || vertices == -3) {
++    primitives = sides == 4 ? group_triangles(quad_patch<payload_record>{record}, first, end, data, mesh, behind, ccw_xor, lane)
++                            : group_triangles(tri_patch<payload_record>{record}, first, end, data, mesh, behind, ccw_xor, lane);
++  } else {
++    int placed = 0;
++    int4 base = int4(0, 0, 0, 0);
++    for (int w = first; w < end; w++) {
++      int shared = w > first ? word_shared(data[w]) : 0;
++      base = place_edges(own_points(record, data[w], shared, sides), shared, base, placed);
++      primitives = workload_runs(workload_at(data, w), base, primitives, mesh, behind, vertices, lane);
+     }
+-    if (lane == 0)
+-      mesh.set_primitive_count(meshlet.triangle_count);
+-    return;
+-  }
+-  object_data tess_workload *workloads = (object_data tess_workload *)data;
+-  int primitives = 0, base[4] = {0, 0, 0, 0}, placed = 0;
+-  for (int w = first; w < end; w++) {
+-    place_edges(workloads, first, w, base, placed);
+-    primitives = vertices == 3 || vertices == -3
+-                     ? group_triangles(workloads[w], base, primitives, mesh, behind, vertices == 3 ? 0 : 3, lane)
+-                     : group_runs(workloads[w], base, primitives, mesh, behind, vertices, lane);
+   }
+   if (lane == 0)
+     mesh.set_primitive_count(primitives);
+ }
+ 
+ void generateGroupTriangle(
+-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
++    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
++    int sides
+ ) asm("mullion.domain_generate_group.triangle");
+ 
+ void
+ generateGroupTriangle(
+-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
++    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
++    int sides
+ ) {
+-  generate_group(first, end, data, mesh, behind, 3, lane, templates);
++  generate_group(first, end, data, mesh, behind, 3, lane, templates, sides);
+ }
+ 
+ void generateGroupTriangleCCW(
+-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
++    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
++    int sides
+ ) asm("mullion.domain_generate_group.triangle_ccw");
+ 
+ void
+ generateGroupTriangleCCW(
+-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
++    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
++    int sides
+ ) {
+-  generate_group(first, end, data, mesh, behind, -3, lane, templates);
++  generate_group(first, end, data, mesh, behind, -3, lane, templates, sides);
+ }
+ 
+ void generateGroupLine(
+-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
++    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
++    int sides
+ ) asm("mullion.domain_generate_group.line");
+ 
+ void
+ generateGroupLine(
+-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
++    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
++    int sides
+ ) {
+-  generate_group(first, end, data, mesh, behind, 2, lane, templates);
++  generate_group(first, end, data, mesh, behind, 2, lane, templates, sides);
+ }
+ 
+ void generateGroupPoint(
+-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
++    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
++    int sides
+ ) asm("mullion.domain_generate_group.point");
+ 
+ void
+ generateGroupPoint(
+-    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates
++    int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int lane, device const uint *templates,
++    int sides
+ ) {
+-  generate_group(first, end, data, mesh, behind, 1, lane, templates);
++  generate_group(first, end, data, mesh, behind, 1, lane, templates, sides);
+ }
+ 
+ // a geometry shader takes the workload's primitives one at a time, each numbered as above
+@@ -1333,7 +1479,7 @@ generateGroupPoint(
+ // which of the workload's vertices is `corner` of its primitive `n`, when the tessellator outputs `vertices` a
+ // primitive; -1 past the last primitive
+ int
+-primitive_vertex(object_data tess_workload &workload, int n, int corner, int vertices) {
++primitive_vertex(tess_workload workload, int n, int corner, int vertices) {
+   if (vertices == 3) {
+     short3 triangle(0, 0, 0);
+     return workload_triangle(workload, n, triangle) ? triangle[corner] : -1;
+@@ -1359,7 +1505,7 @@ domain_location
+ get_domain_primitive_location(
+     int workload_index, int primitive, int corner, int vertices, int ccw, object_data int *data
+ ) {
+-  object_data tess_workload &workload = ((object_data tess_workload *)data)[workload_index];
++  tess_workload workload = workload_at(data, workload_index);
+   return workload_vertex(workload, primitive_vertex(workload, primitive, ccw && corner ? 3 - corner : corner, vertices));
+ }
+ 
+@@ -1394,7 +1540,7 @@ void
+ generate_piece(
+     int workload_index, int first, int count, int vertices, object_data int *data, Mesh mesh, threadgroup uint *behind
+ ) {
+-  object_data tess_workload &workload = ((object_data tess_workload *)data)[workload_index];
++  tess_workload workload = workload_at(data, workload_index);
+   short primitives = 0;
+   for (; primitives < count && primitive_vertex(workload, first + primitives, 0, vertices) >= 0; primitives++) {
+     short base = primitives * vertices;
+diff --git a/src/airconv/tessellation_limits.hpp b/src/airconv/tessellation_limits.hpp
+index 8241f7d..bd99026 100644
+--- a/src/airconv/tessellation_limits.hpp
++++ b/src/airconv/tessellation_limits.hpp
+@@ -38,6 +38,18 @@ get_integer_factor(float factor, microsoft::D3D11_SB_TESSELLATOR_PARTITIONING pa
+   return integer_factor;
+ }
+ 
++// the words of a patch's record in the payload (air_tessellation.metal's tess_record). it has one for each patch of the
++// object threadgroup, the first patch's last, and after them their workloads, a word each
++constexpr uint32_t tessellation_record_words = 9;
++
++// the sides of a domain's patches, 1 for lines (air_tessellation.metal's tess_record::sides)
++constexpr uint32_t
++tessellation_sides(microsoft::D3D11_SB_TESSELLATOR_DOMAIN domain) {
++  return domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD ? 4
++         : domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE ? 1
++                                                                    : 3;
++}
++
+ // the workloads air_tessellation.metal's emit_workloads writes for a patch of `sides` sides, whose inside has
+ // `points` points along its shorter axis and `long_points` along its longer
+ inline uint32_t
+diff --git a/src/mullion/mullion_tessellation_templates.cpp b/src/mullion/mullion_tessellation_templates.cpp
+index 8674957..daa1019 100644
+--- a/src/mullion/mullion_tessellation_templates.cpp
++++ b/src/mullion/mullion_tessellation_templates.cpp
+@@ -18,27 +18,31 @@ namespace {
+ 
+ namespace {
+ 
+-// a patch of `n` points a side, its factors all whole: the template of every patch whose factors have those points
++using quad = quad_patch<const tess_record *>;
++using triangle = tri_patch<const tess_record *>;
++
++// the record of a patch of `n` points a side, its factors all whole: the template of every patch whose factors have those
++// points
+ template <typename Patch>
+ bool
+-uniform_patch(Patch &patch, int n) {
++uniform_patch(tess_record &record, int n) {
+   float f = float(n - 1);
+   bool made;
+   if constexpr (Patch::sides == 4)
+-    made = make_patch(patch, partitioning::integer, f, f, f, f, f, f);
++    made = make_quad(record, partitioning::integer, f, f, f, f, f, f);
+   else
+-    made = make_patch(patch, partitioning::integer, f, f, f, f);
+-  return made && template_points(patch) == n;
++    made = make_triangle(record, partitioning::integer, f, f, f, f);
++  return made && template_points(Patch{&record}) == n;
+ }
+ 
+ // the place of point i of an edge that runs along ring k's side s (or against side -1 - s), as the template keeps it
+ uint
+-point_code(const quad_patch &patch, int k, int s, const tess_edge &edge, int i) {
++point_code(const quad &patch, int k, int s, const tess_edge &edge, int i) {
+   if (s < 0) {
+     s = -1 - s;
+     i = edge.segments - i;
+   }
+-  int n = patch.n[0], a, b;
++  int n = patch.n(0), a, b;
+   if (!k) {
+     a = s == 0 ? 0 : s == 1 ? i : s == 2 ? n - 1 : n - 1 - i;
+     b = s == 0 ? n - 1 - i : s == 1 ? 0 : s == 2 ? i : n - 1;
+@@ -50,13 +54,13 @@ point_code(const quad_patch &patch, int k, int s, const tess_edge &edge, int i)
+ }
+ 
+ uint
+-point_code(const tri_patch &patch, int k, int s, const tess_edge &edge, int i) {
++point_code(const triangle &patch, int k, int s, const tess_edge &edge, int i) {
+   if (s < 0) {
+     s = -1 - s;
+     i = edge.segments - i;
+   }
+   // a side's last point is the next side's first, which the triangle's formulas place
+-  int m = k ? patch.n - 1 - 2 * k : patch.ring0[s];
++  int m = patch.segments(k, s);
+   if (m <= 0)
+     return uint(k);
+   if (i == m) {
+@@ -101,7 +105,7 @@ build(const Patch &patch, bool interior, built &out, int &meshlet_count) {
+   for (int f = interior ? Patch::sides : 0; f < frame_count(patch); f++) {
+     tess_along along;
+     tess_frame frame = nth_frame(patch, f, along);
+-    tess_zip zip = {frame.inner, frame.outer, 0, 0, 0};
++    tess_zip zip = zip_of(frame.inner, frame.outer);
+     short inner = frame.inner.segments + 1;
+     for (short3 t(0, 0, 0); zip.next(t, 0, inner);) {
+       std::array<int, 3> numbers;
+@@ -172,28 +176,23 @@ make() {
+   header[0] = template_version;
+   header[1] = template_count;
+   for (int interior = 0; interior < 2; interior++)
+-  for (int quad = 0; quad < 2; quad++)
++  for (int domain = 0; domain < 2; domain++)
+     for (int n = 2; n <= template_most_points; n++) {
+       // a small patch's interior is drawn by its workloads: its own mesh threadgroup costs more than the workloads'
+       // one (d3d11_tessellation_bench, factor 4 against 8)
+       if (interior && n < template_least_interior)
+         continue;
+       int first = parts.meshlets.size() / 4, count = 0;
+-      bool made;
+-      if (quad) {
+-        quad_patch patch;
+-        made = uniform_patch(patch, n) && build(patch, interior, parts, count);
+-      } else {
+-        tri_patch patch;
+-        made = uniform_patch(patch, n) && build(patch, interior, parts, count);
+-      }
++      tess_record record;
++      bool made = domain ? uniform_patch<quad>(record, n) && build(quad{&record}, interior, parts, count)
++                         : uniform_patch<triangle>(record, n) && build(triangle{&record}, interior, parts, count);
+       if (!made) {
+         // its meshlets so far are left unnamed
+-        fprintf(stderr, "mullion: no tessellation template of %d points a side (%s%s)\n", n, quad ? "quad" : "triangle",
++        fprintf(stderr, "mullion: no tessellation template of %d points a side (%s%s)\n", n, domain ? "quad" : "triangle",
+                 interior ? ", interior" : "");
+         continue;
+       }
+-      int at = 2 + 2 * ((interior * 2 + quad) * (template_most_points + 1) + n);
++      int at = 2 + 2 * ((interior * 2 + domain) * (template_most_points + 1) + n);
+       header[at] = first;
+       header[at + 1] = count;
+     }
+diff --git a/tests/host/metal/metal_stdlib b/tests/host/metal/metal_stdlib
+index 2280d0b..f7c1d47 100644
+--- a/tests/host/metal/metal_stdlib
++++ b/tests/host/metal/metal_stdlib
+@@ -22,6 +22,10 @@ using std::atomic_int;
+ using std::max;
+ using std::memory_order_relaxed;
+ using std::min;
++struct int2 {
++  int x, y;
++  int2(int a, int b) : x(a), y(b) {}
++};
+ struct uint2 {
+   uint x, y;
+   uint2(uint a, uint b) : x(a), y(b) {}
+diff --git a/tests/host/tessellation_templates.cpp b/tests/host/tessellation_templates.cpp
+index 30a29f6..81f124b 100644
+--- a/tests/host/tessellation_templates.cpp
++++ b/tests/host/tessellation_templates.cpp
+@@ -80,11 +80,12 @@ main() {
+         // whole factors and fractions of them, up to 64
+         float factor = step / 4.0f + (step % 4 == 3 ? 0.37f : 0.0f);
+         bool quad = domain == reference::quad;
+-        t::quad_patch quad_patch;
+-        t::tri_patch tri_patch;
++        t::tess_record record;
++        t::quad_patch<const t::tess_record *> quad_patch{&record};
++        t::tri_patch<const t::tess_record *> tri_patch{&record};
+         auto p = t::partitioning(int(partitioning));
+-        bool made = quad ? t::make_patch(quad_patch, p, factor, factor, factor, factor, factor, factor)
+-                         : t::make_patch(tri_patch, p, factor, factor, factor, factor);
++        bool made = quad ? t::make_quad(record, p, factor, factor, factor, factor, factor, factor)
++                         : t::make_triangle(record, p, factor, factor, factor, factor);
+         if (!made)
+           continue;
+         int n = quad ? t::template_points(quad_patch) : t::template_points(tri_patch);
+@@ -147,24 +148,25 @@ main() {
+         float inside = any(random), edges[4];
+         for (float &edge : edges)
+           edge = trial % 4 == 0 ? inside : any(random);
+-        std::vector<t::tess_workload> workloads(capacity);
++        // the patch is its object threadgroup's third, whose patches' records lie before the workloads, the first's last
++        std::vector<int> payload(tessellation_record_words * 3 + capacity);
+         std::vector<int> groups(capacity + 1, -1);
+         int next[5] = {};
+-        auto data = (int *)workloads.data();
++        auto data = payload.data() + tessellation_record_words * 3;
+         if (quad)
+-          t::generate_workload_quad(0, next, data, capacity, groups.data(), limit, int(partitioning), inside, inside,
++          t::generate_workload_quad(2, next, payload.data(), data, capacity, groups.data(), limit, int(partitioning), inside, inside,
+                                     edges[0], edges[1], edges[2], edges[3], templates);
+         else
+-          t::generate_workload_triangle(0, next, data, capacity, groups.data(), limit, int(partitioning), inside, edges[0],
++          t::generate_workload_triangle(2, next, payload.data(), data, capacity, groups.data(), limit, int(partitioning), inside, edges[0],
+                                         edges[1], edges[2], templates);
+         std::multiset<Primitive> got;
+         bool interior = false;
+         for (int g = 0; g < next[1]; g++) {
+           int first = groups[g] & 0xffff, end = uint(groups[g]) >> 16;
+-          interior = interior || (t::is_template(first, end) && ((t::tess_record *)data)[0].interior);
++          interior = interior || (t::is_template(first, end) && t::record_at(data, first)->interior);
+           std::vector<Corner> at;
+           while (true) {
+-            auto location = t::get_group_location(first, end, at.size(), int4(0, 0, 0, 0), data, templates);
++            auto location = t::get_group_location(first, end, at.size(), int4(0, 0, 0, 0), data, templates, quad ? 4 : 3);
+             if (!location.active)
+               break;
+             at.push_back(corner(location.uv));
+@@ -172,7 +174,7 @@ main() {
+           metal::recorder lanes;
+           t::Mesh mesh{&lanes};
+           for (int lane = 0; lane < 32; lane++)
+-            t::generateGroupTriangle(first, end, data, mesh, nullptr, lane, templates);
++            t::generateGroupTriangle(first, end, data, mesh, nullptr, lane, templates, quad ? 4 : 3);
+           for (uint n = 0; n < lanes.primitives; n++) {
+             Primitive p;
+             for (int c = 0; c < 3; c++) {
+@@ -195,8 +197,9 @@ main() {
+     fail("patches drawn from an interior template", reference::quad, reference::integer, 0, 0, 1);
+ 
+   // a patch whose edges have points unlike its inside's is drawn from no template
+-  t::quad_patch uneven;
+-  if (t::make_patch(uneven, t::partitioning::integer, 8, 8, 8, 9, 8, 8) && t::template_points(uneven))
++  t::tess_record uneven;
++  if (t::make_quad(uneven, t::partitioning::integer, 8, 8, 8, 9, 8, 8) &&
++      t::template_points(t::quad_patch<const t::tess_record *>{&uneven}))
+     fail("a template of unequal points", reference::quad, reference::integer, 9, 1, 0);
+   if (failures) {
+     printf("failed: %u wrong\n", failures);
+diff --git a/tests/host/tessellator.cpp b/tests/host/tessellator.cpp
+index 02d397d..8afd672 100644
+--- a/tests/host/tessellator.cpp
++++ b/tests/host/tessellator.cpp
+@@ -72,6 +72,10 @@ expected(Domain domain, Partitioning partitioning, const Factors &patch, int ver
+   return out;
+ }
+ 
++static_assert(sizeof(tess_record) == 4 * mullion::dxbc::tessellation_record_words);
++// the patch's place in its object threadgroup, whose patches' records lie before the workloads, the first one's last
++constexpr int patch_index = 5;
++
+ int
+ main() {
+   using namespace mullion::dxbc;
+@@ -86,9 +90,11 @@ main() {
+       auto sb_domain = microsoft::D3D11_SB_TESSELLATOR_DOMAIN(domain + 1);
+       auto sb_partitioning = microsoft::D3D11_SB_TESSELLATOR_PARTITIONING(partitioning + 1);
+       uint32_t most_segments = get_integer_factor(declared, sb_partitioning);
+-      // the room a patch's workloads have, and no more
+-      std::vector<tess_workload> workloads(get_max_potential_workload_count(most_segments, sb_domain, sb_partitioning));
+-      auto data = (int *)workloads.data();
++      int sides = tessellation_sides(sb_domain);
++      // the records up to the patch's, and the room its workloads have, and no more
++      size_t room = get_max_potential_workload_count(most_segments, sb_domain, sb_partitioning);
++      std::vector<int> payload(tessellation_record_words * (patch_index + 1) + room);
++      auto data = payload.data() + tessellation_record_words * (patch_index + 1);
+       auto fail = [&](const char *what, const Factors &f, size_t got, size_t want) {
+         if (failures++ < 8)
+           printf(
+@@ -118,28 +124,34 @@ main() {
+         for (auto &factor : f)
+           factor = factor > declared ? declared : factor;
+         // the patch's workloads, and with groups of at most `limit` vertices those groups (none: 0)
+-        std::vector<int> groups(workloads.size());
++        std::vector<int> groups(room);
+         auto generate = [&](int *next, int capacity, int limit) {
+           if (domain == reference::quad)
+-            generate_workload_quad(0, next, data, capacity, groups.data(), limit, partitioning, f[4], f[5], f[0], f[1], f[2], f[3], nullptr);
++            generate_workload_quad(patch_index, next, payload.data(), data, capacity, groups.data(), limit, partitioning, f[4], f[5], f[0], f[1], f[2], f[3], nullptr);
+           else if (domain == reference::triangle)
+-            generate_workload_triangle(0, next, data, capacity, groups.data(), limit, partitioning, f[4], f[0], f[1], f[2], nullptr);
++            generate_workload_triangle(patch_index, next, payload.data(), data, capacity, groups.data(), limit, partitioning, f[4], f[0], f[1], f[2], nullptr);
+           else
+-            generate_workload_isoline(0, next, data, capacity, groups.data(), limit, partitioning, f[0], f[1], nullptr);
++            generate_workload_isoline(patch_index, next, payload.data(), data, capacity, groups.data(), limit, partitioning, f[0], f[1], nullptr);
+         };
+         int count = 0;
+-        generate(&count, workloads.size(), 0);
++        generate(&count, room, 0);
+         // one more than there is room for was not written
+-        if ((size_t)count > workloads.size())
+-          fail("workloads", f, count, workloads.size());
+-        count = std::min<size_t>(count, workloads.size());
++        if ((size_t)count > room)
++          fail("workloads", f, count, room);
++        count = std::min<size_t>(count, room);
++        std::vector<tess_workload> workloads;
++        for (int w = 0; w < count; w++) {
++          workloads.push_back(workload_at(data, w));
++          if (get_domain_patch_index(w, data) != patch_index)
++            fail("a workload's patch", f, get_domain_patch_index(w, data), patch_index);
++        }
+         if (domain != reference::isoline)
+           for (int w = 0; w < count; w++)
+             for (int frame = 0; frame < 4 && workloads[w].edge[frame].segments >= 0; frame += 2) {
+-              tess_zip zip = {workloads[w].edge[frame], workloads[w].edge[frame + 1], 0, 0, 0};
+-              size_t triangles = 0, segments = zip.inner.segments + zip.outer.segments;
++              tess_zip zip = zip_of(workloads[w].edge[frame], workloads[w].edge[frame + 1]);
++              size_t triangles = 0, segments = zip.inner + zip.outer;
+               short3 indices(0, 0, 0);
+-              while (zip.next(indices, 0, zip.inner.segments + 1))
++              while (zip.next(indices, 0, zip.inner + 1))
+                 triangles++;
+               if (triangles != segments)
+                 fail("triangles in a frame", f, triangles, segments);
+@@ -205,9 +217,12 @@ main() {
+                {std::pair{most, 2 * most}, std::pair{most, most}, std::pair{mesh_vertices, (int)mesh_primitive_limit}}) {
+             int next[5] = {};
+             std::fill(groups.begin(), groups.end(), -1);
+-            generate(next, workloads.size(), pack_group_size(limit, primitive_limit));
++            generate(next, room, pack_group_size(limit, primitive_limit));
+             if (next[0] != count)
+               fail("workloads written with groups", f, next[0], count);
++            // the same frames, each side's one after another
++            for (int w = 0; w < count; w++)
++              workloads[w] = workload_at(data, w);
+             std::vector<Primitive> grouped;
+             grouped.reserve(want.size());
+             int expect_first = 0;
+@@ -225,7 +240,7 @@ main() {
+               // the group's vertices, each a location once
+               std::vector<Corner> at;
+               while (true) {
+-                auto location = get_group_location(first, end, at.size(), int4(0, 0, 0, 0), data, nullptr);
++                auto location = get_group_location(first, end, at.size(), int4(0, 0, 0, 0), data, nullptr, sides);
+                 if (!location.active)
+                   break;
+                 at.push_back(corner(location.uv.x, location.uv.y));
+@@ -265,11 +280,11 @@ main() {
+               Mesh lanes_mesh{&lanes};
+               for (int lane = 0; lane < 32; lane++)
+                 if (vertices == 3)
+-                  generateGroupTriangle(first, end, data, lanes_mesh, behind, lane, nullptr);
++                  generateGroupTriangle(first, end, data, lanes_mesh, behind, lane, nullptr, sides);
+                 else if (vertices == 2)
+-                  generateGroupLine(first, end, data, lanes_mesh, behind, lane, nullptr);
++                  generateGroupLine(first, end, data, lanes_mesh, behind, lane, nullptr, sides);
+                 else
+-                  generateGroupPoint(first, end, data, lanes_mesh, behind, lane, nullptr);
++                  generateGroupPoint(first, end, data, lanes_mesh, behind, lane, nullptr, sides);
+               std::vector<Primitive> got_group;
+               bool bad_index = lanes.indices.size() < lanes.primitives * vertices;
+               for (uint n = 0; n < lanes.primitives && !bad_index; n++) {

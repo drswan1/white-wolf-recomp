@@ -1,0 +1,81 @@
+From b586c0c5d1bff7dc5a3c4fdcfcaa5c9ffa307849 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 02:55:31 +0100
+Subject: [PATCH] recomp64: follow jumps from a .pdata function into the middle
+ of another
+
+Hand-written functions share code: MSVC's strcat ends with jumps into the middle of strcpy. A jump target inside
+another .pdata function becomes an entry with that function's whole range, as it already did for leaf functions.
+---
+ win64/tools/translator/discovery.py | 30 ++++++++++++++++++++++-------
+ 1 file changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/win64/tools/translator/discovery.py b/win64/tools/translator/discovery.py
+index 6fc6e5e..287d70a 100644
+--- a/win64/tools/translator/discovery.py
++++ b/win64/tools/translator/discovery.py
+@@ -161,11 +161,15 @@ class Translator:
+         sweep = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_64)   # without operand details: fast linear sweeps
+         covered = PdataRanges(pe.pdata)
+         starts = set(pe.func_starts) | {pe.entry} | {address for address in pe.exports.values() if pe.is_code(address)}
+-        for target in self.pdata_targets(code, sweep):
++        self.shared_blocks = set()   # where a .pdata function jumps into the middle of another one
++        for target in self.pdata_targets(code, sweep, covered):
+             if self.can_start(target, covered):
+                 starts.add(target)
+             elif self.builtin_containing(target) not in (None, target) and pe.is_code(target):
+                 self.builtin_entries.add(target)
++        self.shared_blocks = {target for target in self.shared_blocks
++                              if self.inside_another_function(target, starts, covered)} - set(self.builtin_entries)
++        starts |= self.shared_blocks
+         self.builtin_entries |= self.unreachable_builtin_blocks(code, sweep)
+         starts |= self.builtin_entries
+         self.setjmp_conts = set()
+@@ -204,8 +208,10 @@ class Translator:
+         starts one."""
+         return self.pe.is_code(address) and (address in self.pe.pdata or not covered.contains(address))
+ 
+-    def pdata_targets(self, code, sweep):
+-        """What the .pdata functions refer to outside themselves: lea targets, calls, and tail jumps."""
++    def pdata_targets(self, code, sweep, covered):
++        """What the .pdata functions refer to outside themselves: lea targets, calls, and tail jumps. The jumps are in
++        self.shared_blocks too: hand-written functions share code by jumping into each other (MSVC's strcat ends in
++        the middle of strcpy). Such a block is entered there, with the whole range of the function around it."""
+         pe = self.pe
+         targets = set()
+         for start, (end, _unwind) in pe.pdata.items():
+@@ -232,8 +238,17 @@ class Translator:
+                 target = direct_target(mnemonic, op_str)
+                 if target is not None and (mnemonic == "call" or not (start <= target < end)):
+                     targets.add(target)
++                    if mnemonic != "call" and pe.chain_parent.get(start, start) != self.pdata_function(target, covered):
++                        self.shared_blocks.add(target)
+         return targets
+ 
++    def pdata_function(self, address, covered):
++        """The start of the .pdata function whose code (or chained part) holds address, or None."""
++        if not covered.contains(address):
++            return None
++        part = covered.starts[bisect.bisect_right(covered.starts, address) - 1]
++        return self.pe.chain_parent.get(part, part)
++
+     def find_setjmp_continuations(self, code, starts):
+         """longjmp (runtime) re-enters the guest at the instruction after `call setjmp`, so each such return address
+         becomes a function of its own (the containing function also keeps that code inline).
+@@ -470,11 +485,12 @@ class Translator:
+         return regions
+ 
+     def widen_continuation_regions(self, chained_parts):
+-        """A setjmp or catch continuation (or an entry into a V8 builtin's middle) is entered mid-function and
+-        branches anywhere in it (loops back to before itself): give it the whole range of the function that contains
+-        it. (The continuation's own start must not cut the containing function's region short either.)"""
++        """A setjmp or catch continuation (or a shared block, or an entry into a V8 builtin's middle) is entered
++        mid-function and branches anywhere in it (loops back to before itself): give it the whole range of the
++        function that contains it. (The continuation's own start must not cut the containing function's region short
++        either.)"""
+         pe = self.pe
+-        continuations = self.setjmp_conts | self.eh_conts | self.builtin_entries
++        continuations = self.setjmp_conts | self.eh_conts | self.builtin_entries | self.shared_blocks
+         if not continuations:
+             return
+         pdata_starts = sorted(pe.pdata)

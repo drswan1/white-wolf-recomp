@@ -1,0 +1,214 @@
+From 15cf5e507a4ddd4ef7a13818a70f7ad6d1b0dc52 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 02:52:05 +0100
+Subject: [PATCH] recomp64: --volatile-metadata keeps x86's memory order only
+ where the image asks for it
+
+MSVC lists every access to volatile or atomic memory in the image (/volatileMetadata, on by default for x64). In the
+code the table covers, all other accesses could be reordered by the compiler already, so they become ordinary loads
+and stores. Code outside of it (assembly, old libraries) stays ordered.
+---
+ win64/runtime/cpu.h                  | 32 ++++++++++++++++++++++++++++
+ win64/tools/pe.py                    | 22 +++++++++++++++++++
+ win64/tools/recomp64.py              |  6 ++++++
+ win64/tools/translator/codegen.py    |  7 +++++-
+ win64/tools/translator/discovery.py  |  9 ++++++++
+ win64/tools/translator/postpasses.py | 14 +++++++++++-
+ 6 files changed, 88 insertions(+), 2 deletions(-)
+
+diff --git a/win64/runtime/cpu.h b/win64/runtime/cpu.h
+index 4b7b710..e04f0b3 100644
+--- a/win64/runtime/cpu.h
++++ b/win64/runtime/cpu.h
+@@ -410,6 +410,38 @@ static inline __attribute__((always_inline)) void wrsd(uint64_t a, double v) {
+ static inline __attribute__((always_inline)) void wrsx(uint64_t a, XMM v) {
+     memcpy((void *)(uintptr_t)a, &v, 16);
+ }
++// Accesses no other thread relies on the order of (rdu*, wru*: recomp64.py --volatile-metadata decides): one ordinary
++// load or store each, at any alignment. Volatile, so the compiler still makes every one of them: a loop that waits for
++// another thread keeps reading, even where the program forgot to say that the variable is shared.
++typedef uint16_t rt_any16 __attribute__((aligned(1)));
++typedef uint32_t rt_any32 __attribute__((aligned(1)));
++typedef uint64_t rt_any64 __attribute__((aligned(1)));
++typedef float rt_anyf __attribute__((aligned(1)));
++typedef double rt_anyd __attribute__((aligned(1)));
++typedef uint64_t rt_any128 __attribute__((vector_size(16), aligned(1)));
++#define RT_UNORDERED(T, n, M)                                                                                          \
++    static inline __attribute__((always_inline)) T rdu##n(uint64_t a) {                                                \
++        return *(volatile M *)(uintptr_t)a;                                                                            \
++    }                                                                                                                  \
++    static inline __attribute__((always_inline)) void wru##n(uint64_t a, T v) {                                        \
++        *(volatile M *)(uintptr_t)a = v;                                                                               \
++    }
++// clang-format off
++RT_UNORDERED(uint8_t, 8, uint8_t)
++RT_UNORDERED(uint16_t, 16, rt_any16)
++RT_UNORDERED(uint32_t, 32, rt_any32)
++RT_UNORDERED(uint64_t, 64, rt_any64)
++RT_UNORDERED(float, f, rt_anyf)
++RT_UNORDERED(double, d, rt_anyd)
++// clang-format on
++static inline __attribute__((always_inline)) XMM rdux(uint64_t a) {
++    XMM v;
++    v.vq = *(volatile rt_any128 *)(uintptr_t)a;
++    return v;
++}
++static inline __attribute__((always_inline)) void wrux(uint64_t a, XMM v) {
++    *(volatile rt_any128 *)(uintptr_t)a = v.vq;
++}
+ #define P8(a) ((uint8_t *)(uintptr_t)(a))
+ #define P16(a) ((uint16_t *)(uintptr_t)(a))
+ #define P32(a) ((uint32_t *)(uintptr_t)(a))
+diff --git a/win64/tools/pe.py b/win64/tools/pe.py
+index b85ec0f..63122f6 100644
+--- a/win64/tools/pe.py
++++ b/win64/tools/pe.py
+@@ -6,6 +6,7 @@ import lief
+ 
+ IMAGE_SCN_MEM_EXECUTE = 0x20000000
+ UNW_FLAG_EHANDLER_OR_UHANDLER = 3   # the unwind info names a handler (exception or termination)
++LOAD_CONFIG_VOLATILE_METADATA = 0x100   # IMAGE_LOAD_CONFIG_DIRECTORY64.VolatileMetadataPointer
+ UNW_FLAG_CHAININFO = 4              # the unwind info continues another function's (a funclet or cold part)
+ 
+ 
+@@ -153,6 +154,27 @@ class PE:
+     def contains(self, addr):
+         return self.seg(addr)[0] is not None
+ 
++    def volatile_metadata(self):
++        """The table MSVC writes with /volatileMetadata (on by default for x64): (the addresses of the instructions
++        that access volatile or atomic memory, the [(start, end)] of the code the table covers), or None without it.
++        In that code every other access was free to be reordered by the compiler, so it needs no ordering here either;
++        Windows on Arm uses the table in the same way to run x64 programs."""
++        load_config = self.bin.data_directory(lief.PE.DataDirectory.TYPES.LOAD_CONFIG_TABLE).rva
++        if not load_config:
++            return None
++        load_config += self.base
++        size = struct.unpack("<I", self.read(load_config, 4))[0]
++        if size < LOAD_CONFIG_VOLATILE_METADATA + 8:
++            return None
++        table = struct.unpack("<Q", self.read(load_config + LOAD_CONFIG_VOLATILE_METADATA, 8))[0]
++        if not table:
++            return None
++        _size, _version, accesses, accesses_size, ranges, ranges_size = struct.unpack("<6I", self.read(table, 24))
++        addresses = {self.base + rva for rva, in struct.iter_unpack("<I", self.read(self.base + accesses, accesses_size))}
++        covered = sorted((self.base + rva, self.base + rva + length)
++                         for rva, length in struct.iter_unpack("<II", self.read(self.base + ranges, ranges_size)))
++        return addresses, covered
++
+     def is_code(self, addr):
+         return any(lo <= addr < hi for lo, hi in self.code_ranges)
+ 
+diff --git a/win64/tools/recomp64.py b/win64/tools/recomp64.py
+index 38b43d5..0a77acc 100644
+--- a/win64/tools/recomp64.py
++++ b/win64/tools/recomp64.py
+@@ -9,6 +9,8 @@ usage: recomp64.py IMAGE OUTDIR [options]
+   --native FILE    guest functions replaced by native C: "address name" lines
+   --patches FILE   guest instructions replaced by C: "address code" lines
+   --plain-memory FILE  guest functions whose loads and stores go without x86's memory order: one address a line
++  --volatile-metadata  keep x86's memory order only for the accesses the image lists as volatile or atomic (MSVC's
++                   /volatileMetadata table; PE.volatile_metadata), and in code the table doesn't cover
+   --probes FILE    C run before guest instructions, for debugging: "address code" lines
+   --module NAME    IMAGE is a DLL: its tables register it as module NAME at startup
+   --rebase HEX     load IMAGE at this base instead of its preferred one (DLLs: see MODULE_RULES in win64.mk)
+@@ -317,6 +319,10 @@ def main():
+     TR.carry_flags = "--carry-flags" in sys.argv
+     TR.use_avx = "--avx" in sys.argv
+     TR.find_live_registers = "--live-registers" in sys.argv
++    if "--volatile-metadata" in sys.argv:
++        TR.volatile_metadata = TR.pe.volatile_metadata()
++        if TR.volatile_metadata is None:
++            sys.exit("--volatile-metadata: the image has no volatile metadata")
+     TR.funcs_set = set(TR.funcs)
+     TR.funcs = TR.funcs_set   # membership tests in FuncGen
+     unknown = sorted(PLAIN_MEMORY - TR.funcs_set)
+diff --git a/win64/tools/translator/codegen.py b/win64/tools/translator/codegen.py
+index e603844..179a537 100644
+--- a/win64/tools/translator/codegen.py
++++ b/win64/tools/translator/codegen.py
+@@ -12,7 +12,8 @@ import capstone as cs
+ from capstone import x86 as X
+ 
+ from .registers import REG, UNSIGNED, SIGNED, CONDITIONS, Unsupported, cname
+-from .postpasses import plain_stack_accesses, const_loads, plain_memory_accesses, cache_registers
++from .postpasses import (plain_stack_accesses, const_loads, plain_memory_accesses, unordered_accesses, cache_registers,
++                         UNORDERED_START, UNORDERED_END)
+ from .function_body import FunctionBody
+ from .operands import Operands
+ from .control import Control
+@@ -95,6 +96,7 @@ class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps,
+         text = const_loads(self.tr.pe, text)
+         if self.addr in PLAIN_MEMORY:
+             text = plain_memory_accesses(text)
++        text = unordered_accesses(text)
+         return cache_registers(text, stores)
+ 
+     def flow(self):
+@@ -138,6 +140,9 @@ class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps,
+             if self.tr.find_live_registers:
+                 self.lines[first_line:] = [mark_unknown_targets(instruction, line) for line in self.lines[first_line:]]
+                 self.instruction_texts.append("\n".join(self.lines[first_line:]))
++            if len(self.lines) > first_line and not self.tr.needs_order(instruction.address):
++                self.lines[first_line] = UNORDERED_START + self.lines[first_line]
++                self.lines[-1] += UNORDERED_END
+             previous = instruction
+         if previous is not None and not self.ends_block(previous):
+             # the last instruction runs into the next function
+diff --git a/win64/tools/translator/discovery.py b/win64/tools/translator/discovery.py
+index 1afb7ce..6fc6e5e 100644
+--- a/win64/tools/translator/discovery.py
++++ b/win64/tools/translator/discovery.py
+@@ -89,11 +89,20 @@ class Translator:
+         self.builtin_entries = set()   # where code outside a builtin branches into its middle
+         self.carry_flags = False   # --carry-flags (carried_flags.py)
+         self.find_live_registers = False   # --live-registers (live_registers.py)
++        self.volatile_metadata = None   # --volatile-metadata: PE.volatile_metadata()
+         self.flag_reading_entries = {}   # function start -> whether it reads flags a jump carries (carried_flags.py)
+         if v8_builtins:
+             self.use_v8_builtins(v8_builtins)
+         self.discover()
+ 
++    def needs_order(self, address):
++        """Whether the accesses of the instruction at address have to keep x86's memory order."""
++        if self.volatile_metadata is None:
++            return True
++        addresses, covered = self.volatile_metadata
++        k = bisect.bisect_right(covered, (address, float("inf"))) - 1
++        return address in addresses or k < 0 or address >= covered[k][1]
++
+     def use_v8_builtins(self, path):
+         """Reads the builtins' ranges (v8_builtins.py writes them: "rva length" lines, hex) and makes each one
+         function. V8's .pdata for them doesn't follow MSVC's: a builtin is several ranges, with code between them
+diff --git a/win64/tools/translator/postpasses.py b/win64/tools/translator/postpasses.py
+index 49f1cd6..907b1e6 100644
+--- a/win64/tools/translator/postpasses.py
++++ b/win64/tools/translator/postpasses.py
+@@ -2,7 +2,7 @@
+ 
+ FuncGen first writes every instruction against the CPU struct (C.rax, C.xmm[3], rd32(address)...). These passes then
+ rewrite the finished function's C text, in this order: plain_stack_accesses, const_loads, plain_memory_accesses
+-(listed functions only), cache_registers.
++(listed functions only), unordered_accesses, cache_registers.
+ """
+ import re
+ import sys
+@@ -32,6 +32,18 @@ def plain_memory_accesses(text):
+     return ORDERED_ACCESS.sub(r"\1s\2(", text)
+ 
+ 
++# ---------------- accesses the volatile metadata doesn't list ----------------
++
++# --volatile-metadata: FuncGen.body puts the C of every instruction whose accesses need no ordering between these two
++# characters. What the passes above left ordered in there becomes the unordered accessor of its size (rdu*, wru*).
++UNORDERED_START, UNORDERED_END = "\x01", "\x02"
++UNORDERED_CODE = re.compile(UNORDERED_START + "([^" + UNORDERED_END + "]*)" + UNORDERED_END)
++
++
++def unordered_accesses(text):
++    return UNORDERED_CODE.sub(lambda match: ORDERED_ACCESS.sub(r"\1u\2(", match.group(1)), text)
++
++
+ # ---------------- constant loads ----------------
+ 
+ # Loads from fixed addresses inside the image's read-only sections (.rdata, .text, .pdata...) read data that never

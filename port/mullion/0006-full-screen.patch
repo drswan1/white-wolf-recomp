@@ -1,0 +1,80 @@
+From 86a35e3f1d691b350d94482db619ef9cffc8d686 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 20:51:44 +0100
+Subject: [PATCH] Full screen in the native build: the program changes the
+ monitor's mode
+
+---
+ src/util/native/mullion_host.h   |  3 +++
+ src/util/wsi_window_headless.cpp | 16 ++++++++++------
+ 2 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/src/util/native/mullion_host.h b/src/util/native/mullion_host.h
+index ca5dceb..ad6ab97 100644
+--- a/src/util/native/mullion_host.h
++++ b/src/util/native/mullion_host.h
+@@ -53,6 +53,9 @@ void *mullion_host_monitor(uint32_t index);
+ int mullion_host_monitor_rect(void *monitor, int32_t rect[4]);
+ // the monitor's mode `number`, counted from 0, or its current one for 0xffffffff
+ int mullion_host_monitor_mode(void *monitor, uint32_t number, uint32_t *width, uint32_t *height, uint32_t *hertz);
++// a swap chain goes to full screen in this mode of the monitor's, or with 0 x 0 back to the desktop's. the program places
++// and restyles its window itself [it can't: SetFullscreenState fails]
++int mullion_host_set_monitor_mode(void *monitor, uint32_t width, uint32_t height, uint32_t hertz);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/util/wsi_window_headless.cpp b/src/util/wsi_window_headless.cpp
+index cd1ba01..8c193f3 100644
+--- a/src/util/wsi_window_headless.cpp
++++ b/src/util/wsi_window_headless.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "util_string.hpp"
+ #include "log/log.hpp"
++#include "native/mullion_host.h"
+ 
+ namespace mullion::wsi {
+ 
+@@ -30,33 +31,36 @@ bool resizeWindow(HWND hWindow, MullionWindowState *pState, uint32_t width,
+ }
+ 
+ bool setWindowMode(HMONITOR hMonitor, HWND hWindow, const WsiMode &mode) {
+-  return false;
++  const auto &rate = mode.refreshRate;
++  return HOST(set_monitor_mode) && HOST(set_monitor_mode)(hMonitor, mode.width, mode.height,
++                                                          rate.denominator ? rate.numerator / rate.denominator : 0);
+ }
+ 
++// the program itself makes its window cover the screen, and gives it its frame again
+ bool enterFullscreenMode(HMONITOR hMonitor, HWND hWindow,
+                          MullionWindowState *pState,
+                          [[maybe_unused]] bool modeSwitch) {
+-  return false;
++  return HOST(set_monitor_mode) != nullptr;
+ }
+ 
+ bool leaveFullscreenMode(HWND hWindow, MullionWindowState *pState,
+                          bool restoreCoordinates) {
+-  return false;
++  return true;
+ }
+ 
+ bool restoreDisplayMode(HMONITOR hMonitor) {
+-  return false;
++  return HOST(set_monitor_mode) && HOST(set_monitor_mode)(hMonitor, 0, 0, 0);
+ }
+ 
+ HMONITOR getWindowMonitor(HWND hWindow) {
+-  return 0;
++  return ::MonitorFromWindow(hWindow, MONITOR_DEFAULTTOPRIMARY);
+ }
+ 
+ bool isWindow(HWND hWindow) { return true; }
+ 
+ bool updateFullscreenWindow(HMONITOR hMonitor, HWND hWindow, MullionWindowState *pState,
+                             bool forceTopmost) {
+-  return false;
++  return true;
+ }
+ 
+ bool isForeground(HWND hWindow) { return true; }

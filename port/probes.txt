@@ -1,0 +1,2 @@
+# C that runs before a guest instruction (recomp64.py --probes): "address code". For witcher3.exe 5.0.0.1145604.
+141b7cf80 rt_log("[w3] WinMain reached: the start-up code and the static constructors are done\n");

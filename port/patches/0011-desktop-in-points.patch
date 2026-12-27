@@ -1,0 +1,144 @@
+From c1db5a522ee8b2e93a3a5bef4a805bff3d9d88dd Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 12:03:57 +0100
+Subject: [PATCH] rt_game.desktop_in_points: the desktop is as large as macOS
+ counts it
+
+A game that takes the pointer's place on the desktop for its place in the picture needs a desktop of the picture's size.
+A point of the Mac's mouse is a pixel for the game then. The scripted mouse counts in points, as a real one does.
+---
+ win64/runtime/cocoa.c   | 15 ++++++++++-----
+ win64/runtime/display.c | 32 ++++++++++++++++++++------------
+ win64/runtime/game.h    |  4 ++++
+ win64/runtime/window.c  |  3 ++-
+ 4 files changed, 36 insertions(+), 18 deletions(-)
+
+diff --git a/win64/runtime/cocoa.c b/win64/runtime/cocoa.c
+index 9606e31..8aade60 100644
+--- a/win64/runtime/cocoa.c
++++ b/win64/runtime/cocoa.c
+@@ -284,6 +284,11 @@ static double mouse_scale(void) {
+     return scale;
+ }
+ 
++// Pixels the game's mouse moves for each point of the Mac's. A display mode doesn't change it, as on Windows.
++static double motion_per_point(void) {
++    return (rt_game.desktop_in_points ? 1 : pixels_per_point) * mouse_scale();
++}
++
+ // Input statistics (rawinput.c): the event's age on arrival, the silence before it, its size.
+ static void count_motion_event(double dx_points, double dy_points, uint64_t event_ns) {
+     static uint64_t last_event_ns;
+@@ -314,8 +319,8 @@ static void on_mouse_moved(void *context, double dx_points, double dy_points, co
+     static double carried_x;
+     static double carried_y;
+     count_motion_event(dx_points, dy_points, mouse->time_ns);
+-    carried_x += dx_points * pixels_per_point * mouse_scale();
+-    carried_y += dy_points * pixels_per_point * mouse_scale();
++    carried_x += dx_points * motion_per_point();
++    carried_y += dy_points * motion_per_point();
+     int dx = (int)carried_x;
+     int dy = (int)carried_y;
+     carried_x -= dx;
+@@ -595,11 +600,11 @@ static void mouse_by_script_work(void *context) {   // main thread
+         on_mouse_button(mouse->window, mouse->button, mouse->down, &state);
+         return;
+     }
+-    state.x += mouse->dx;
+-    state.y += mouse->dy;
++    state.x += (int)lround(mouse->dx * motion_per_point());
++    state.y += (int)lround(mouse->dy * motion_per_point());
+     state.x = state.x < 0 ? 0 : state.x >= width ? width - 1 : state.x;
+     state.y = state.y < 0 ? 0 : state.y >= height ? height - 1 : state.y;
+-    on_mouse_moved(mouse->window, mouse->dx / pixels_per_point, mouse->dy / pixels_per_point, &state);
++    on_mouse_moved(mouse->window, mouse->dx, mouse->dy, &state);
+ }
+ 
+ void cocoa_mouse_by_script(void *window, int dx, int dy, int button, int down) {
+diff --git a/win64/runtime/display.c b/win64/runtime/display.c
+index 84bc81c..0960821 100644
+--- a/win64/runtime/display.c
++++ b/win64/runtime/display.c
+@@ -38,7 +38,7 @@ typedef struct {
+     uint32_t hz;
+     uint32_t native_w;
+     uint32_t native_h;
+-    uint32_t desktop_w;   // native unless RT_DESKTOP
++    uint32_t desktop_w;   // native unless RT_DESKTOP or rt_game.desktop_in_points
+     uint32_t desktop_h;
+     Mode *modes;
+     int mode_count;
+@@ -168,17 +168,25 @@ static void disp_init(void) {
+         display->native_h = display->h;
+         add_mode(display, display->w, display->h, display->hz);
+         // RT_DESKTOP=WxH: the primary display's desktop is emulated at W x H from the start, so a game in
+-        // borderless fullscreen renders at W x H and macOS scales the result to the real screen
+-        unsigned env_w = 0;
+-        unsigned env_h = 0;
++        // borderless fullscreen renders at W x H and macOS scales the result to the real screen.
++        // rt_game.desktop_in_points: the same with the size in points, if RT_DESKTOP doesn't name one
++        unsigned desktop_w = 0;
++        unsigned desktop_h = 0;
+         const char *env = getenv("RT_DESKTOP");
+-        if (!display_count && env && sscanf(env, "%ux%u", &env_w, &env_h) == 2 && env_w >= 640 && env_h >= 480 &&
+-            (env_w != display->w || env_h != display->h)) {
+-            display->w = env_w;
+-            display->h = env_h;
+-            display->desktop_w = env_w;
+-            display->desktop_h = env_h;
+-            add_mode(display, env_w, env_h, display->hz);
++        if ((!env || sscanf(env, "%ux%u", &desktop_w, &desktop_h) != 2) && rt_game.desktop_in_points) {
++            double width;
++            double height;
++            host_main_display_points(&width, &height);
++            desktop_w = (unsigned)lround(width);
++            desktop_h = (unsigned)lround(height);
++        }
++        if (!display_count && desktop_w >= 640 && desktop_h >= 480 &&
++            (desktop_w != display->w || desktop_h != display->h)) {
++            display->w = desktop_w;
++            display->h = desktop_h;
++            display->desktop_w = desktop_w;
++            display->desktop_h = desktop_h;
++            add_mode(display, desktop_w, desktop_h, display->hz);
+         }
+         qsort(display->modes, display->mode_count, sizeof(Mode), mode_cmp);
+         rt_log("[display] DISPLAY%d: %ux%u @ %u Hz at (%d,%d)%s, %d modes\n", display_count + 1, display->w, display->h,
+@@ -191,7 +199,7 @@ static void disp_init(void) {
+     }
+     if (display_count &&
+         (displays[0].desktop_w != displays[0].native_w || displays[0].desktop_h != displays[0].native_h)) {
+-        rt_log("[display] RT_DESKTOP: desktop %ux%u, scaled to the %ux%u screen\n", displays[0].desktop_w,
++        rt_log("[display] desktop %ux%u, scaled to the %ux%u screen\n", displays[0].desktop_w,
+                displays[0].desktop_h, displays[0].native_w, displays[0].native_h);
+         cocoa_set_virtual_screen((int)displays[0].desktop_w, (int)displays[0].desktop_h);
+     }
+diff --git a/win64/runtime/game.h b/win64/runtime/game.h
+index c9ce52b..3cac26e 100644
+--- a/win64/runtime/game.h
++++ b/win64/runtime/game.h
+@@ -138,6 +138,10 @@ typedef struct {
+     // The displays and their modes have exactly the sizes macOS gives. 0: a size within 0.2 % of a simple ratio is moved
+     // onto it (3600x2338 becomes 3600x2340, 20:13), for a game that sorts resolutions by their ratio
+     int exact_display_sizes;
++    // The primary display's desktop is as large as macOS counts it, in points ("looks like 1800 x 1169"), and macOS scales
++    // the picture to the screen's pixels. A point of the Mac's mouse is a pixel for the game. 0: the desktop has the
++    // screen's pixels. RT_DESKTOP=WxH sets any other size
++    int desktop_in_points;
+ } RtGame;
+ 
+ extern const RtGame rt_game;
+diff --git a/win64/runtime/window.c b/win64/runtime/window.c
+index d73a26f..45c8142 100644
+--- a/win64/runtime/window.c
++++ b/win64/runtime/window.c
+@@ -2835,7 +2835,8 @@ void I_user32_dll_CallNextHookEx(CPU *c) {
+ // "ms:item,ms:item,...": after each delay (ms since the previous item) press a key or take a screenshot.
+ // Items: esc enter up down left right tab space backspace, a mac key code number, or shot=/path.ppm.
+ // "space+1500" holds the key for 1500 ms (60 ms without a number).
+-// "mouse=300/-20+400" moves the mouse 300 pixels right and 20 up within 400 ms; "click" and "rightclick" are its buttons.
++// "mouse=300/-20+400" moves the mouse 300 of the Mac's points right and 20 up within 400 ms; "click" and "rightclick" are
++// its buttons.
+ // Keys go to the window the game renders into, like real key presses (window messages + DirectInput).
+ #include <pthread.h>
+ #include <unistd.h>

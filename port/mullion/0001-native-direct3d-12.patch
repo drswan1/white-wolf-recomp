@@ -1,0 +1,1737 @@
+From 5edb41f5f95f90d969dd67df98f93a2fb3240b9e Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 03:22:30 +0100
+Subject: [PATCH] Native macOS build with Direct3D 12
+
+Mullion's native build (without Wine) no longer compiled: its Direct3D 12 and DXGI code calls Windows functions that
+only the Wine build has. This gives a native build:
+- the Windows functions the code calls (src/util/native). What belongs to the program that loads Mullion, which is
+  its handles, windows, monitors and clock, is asked of that program (mullion_host.h)
+- WCHAR with 16 bits, so that structures have the layout a Windows program gives them
+- events that are set when the GPU reaches a value, which were left out of it
+- methods that return a structure through a pointer argument (WIDL_EXPLICIT_AGGREGATE_RETURNS), the same for every
+  caller
+Sharing between processes, dirty rectangles and drawing without Metal fail or do nothing in it, as documented there.
+Direct3D 10 and 11 are left out of it. The Wine build is meant to be unchanged, but was not built.
+---
+ include/native/windows/winbase.h           |   3 +
+ include/native/windows/wincrypt.h          |   3 +
+ include/native/windows/windef.h            |   3 +
+ include/native/windows/windows.h           |   3 +-
+ include/native/windows/windows_base.h      |  29 +-
+ include/native/windows/windows_functions.h | 242 ++++++++++
+ include/native/windows/wingdi.h            |   3 +
+ include/native/windows/winuser.h           |   3 +
+ meson.build                                |   6 +
+ src/d3d12/d3d12.cpp                        |   5 +
+ src/d3d12/d3d12_device.hpp                 |   4 +-
+ src/d3d12/d3d12_device_child.hpp           |   2 +-
+ src/d3d12/d3d12_pipeline_compute.cpp       |  10 +-
+ src/d3d12/d3d12_state_object.cpp           |  56 +--
+ src/d3d12/d3d12_texture.cpp                |   7 +-
+ src/d3d12/meson.build                      |   4 +-
+ src/dxgi/dxgi_factory.cpp                  |   2 +-
+ src/dxgi/dxgi_swapchain_settings.hpp       |   8 +
+ src/meson.build                            |   3 +
+ src/mullion/mullion_diag.hpp               |   1 +
+ src/mullion/mullion_fence.cpp              |  23 +
+ src/mullion/mullion_fence.hpp              |   2 -
+ src/nativemetal/meson.build                |   2 +
+ src/util/meson.build                       |   1 +
+ src/util/native/mullion_host.h             |  80 ++++
+ src/util/native/windows_functions.cpp      | 519 +++++++++++++++++++++
+ src/util/util_string.cpp                   |   6 +-
+ src/util/util_string.hpp                   |  14 +-
+ src/winemetal/unix/winemetal_unix.c        |  54 +--
+ src/winemetal/winemetal_thunks.c           |  31 ++
+ 30 files changed, 1045 insertions(+), 84 deletions(-)
+ create mode 100644 include/native/windows/winbase.h
+ create mode 100644 include/native/windows/wincrypt.h
+ create mode 100644 include/native/windows/windef.h
+ create mode 100644 include/native/windows/windows_functions.h
+ create mode 100644 include/native/windows/wingdi.h
+ create mode 100644 include/native/windows/winuser.h
+ create mode 100644 src/util/native/mullion_host.h
+ create mode 100644 src/util/native/windows_functions.cpp
+
+diff --git a/include/native/windows/winbase.h b/include/native/windows/winbase.h
+new file mode 100644
+index 0000000..0b40282
+--- /dev/null
++++ b/include/native/windows/winbase.h
+@@ -0,0 +1,3 @@
++#pragma once
++
++#include "windows.h"
+diff --git a/include/native/windows/wincrypt.h b/include/native/windows/wincrypt.h
+new file mode 100644
+index 0000000..0b40282
+--- /dev/null
++++ b/include/native/windows/wincrypt.h
+@@ -0,0 +1,3 @@
++#pragma once
++
++#include "windows.h"
+diff --git a/include/native/windows/windef.h b/include/native/windows/windef.h
+new file mode 100644
+index 0000000..0b40282
+--- /dev/null
++++ b/include/native/windows/windef.h
+@@ -0,0 +1,3 @@
++#pragma once
++
++#include "windows.h"
+diff --git a/include/native/windows/windows.h b/include/native/windows/windows.h
+index 5ffa7b2..36f8c87 100644
+--- a/include/native/windows/windows.h
++++ b/include/native/windows/windows.h
+@@ -1,4 +1,5 @@
+ #pragma once
+ 
+ #include "windows_base.h"
+-#include "unknwn.h"
+\ No newline at end of file
++#include "unknwn.h"
++#include "windows_functions.h"
+diff --git a/include/native/windows/windows_base.h b/include/native/windows/windows_base.h
+index b547278..fb9ff3d 100644
+--- a/include/native/windows/windows_base.h
++++ b/include/native/windows/windows_base.h
+@@ -27,7 +27,13 @@ typedef int32_t *LPLONG;
+ 
+ typedef int32_t HRESULT;
+ 
+-typedef wchar_t WCHAR;
++// 16 bits, as on Windows, so that structures with text have the layout a Windows program gives them. macOS's
++// wchar_t has 32: WIDE("...") is a literal of WCHARs, and mullion::wide_string a string of them
++#ifdef __cplusplus
++typedef char16_t WCHAR;
++#else
++typedef uint16_t WCHAR;
++#endif
+ typedef WCHAR *NWPSTR, *LPWSTR, *PWSTR;
+ typedef unsigned char UCHAR, *PUCHAR;
+ 
+@@ -132,9 +138,8 @@ typedef UINT_PTR* PUINT_PTR;
+ #endif /*STRICT*/
+ 
+ typedef char* LPSTR;
+-typedef wchar_t* LPWSTR;
+ typedef const char* LPCSTR;
+-typedef const wchar_t* LPCWSTR;
++typedef const WCHAR* LPCWSTR, *PCWSTR;
+ 
+ typedef struct LUID {
+   DWORD LowPart;
+@@ -252,6 +257,7 @@ typedef struct RGNDATA {
+ #define E_NOTIMPL     ((HRESULT)0x80004001)
+ #define E_OUTOFMEMORY ((HRESULT)0x8007000E)
+ #define E_POINTER     ((HRESULT)0x80004003)
++#define E_ACCESSDENIED ((HRESULT)0x80070005)
+ 
+ #define DXGI_STATUS_OCCLUDED                     ((HRESULT)0x087a0001)
+ #define DXGI_STATUS_CLIPPED                      ((HRESULT)0x087a0002)
+@@ -289,6 +295,9 @@ typedef struct RGNDATA {
+ #define DXGI_ERROR_SDK_COMPONENT_MISSING         ((HRESULT)0x887A002D)
+ #define DXGI_ERROR_ALREADY_EXISTS                ((HRESULT)0x887A0036)
+ 
++#define D3D12_ERROR_ADAPTER_NOT_FOUND            ((HRESULT)0x887E0001)
++#define D3D12_ERROR_DRIVER_VERSION_MISMATCH      ((HRESULT)0x887E0002)
++
+ #define WINAPI
+ #define WINUSERAPI
+ 
+@@ -388,13 +397,13 @@ typedef struct RGNDATA {
+ # define DEFINE_ENUM_FLAG_OPERATORS(type) \
+ extern "C++" \
+ { \
+-    inline type operator &(type x, type y) { return (type)((int)x & (int)y); } \
+-    inline type operator &=(type &x, type y) { return (type &)((int &)x &= (int)y); } \
+-    inline type operator ~(type x) { return (type)~(int)x; } \
+-    inline type operator |(type x, type y) { return (type)((int)x | (int)y); } \
+-    inline type operator |=(type &x, type y) { return (type &)((int &)x |= (int)y); } \
+-    inline type operator ^(type x, type y) { return (type)((int)x ^ (int)y); } \
+-    inline type operator ^=(type &x, type y) { return (type &)((int &)x ^= (int)y); } \
++    constexpr type operator &(type x, type y) { return (type)((int)x & (int)y); } \
++    constexpr type operator &=(type &x, type y) { return x = (type)((int)x & (int)y); } \
++    constexpr type operator ~(type x) { return (type)~(int)x; } \
++    constexpr type operator |(type x, type y) { return (type)((int)x | (int)y); } \
++    constexpr type operator |=(type &x, type y) { return x = (type)((int)x | (int)y); } \
++    constexpr type operator ^(type x, type y) { return (type)((int)x ^ (int)y); } \
++    constexpr type operator ^=(type &x, type y) { return x = (type)((int)x ^ (int)y); } \
+ }
+ #else
+ # define DEFINE_ENUM_FLAG_OPERATORS(type)
+diff --git a/include/native/windows/windows_functions.h b/include/native/windows/windows_functions.h
+new file mode 100644
+index 0000000..fb34e88
+--- /dev/null
++++ b/include/native/windows/windows_functions.h
+@@ -0,0 +1,242 @@
++#pragma once
++
++// The Windows functions Mullion's own code calls, for its native macOS build (src/util/native/windows_functions.cpp).
++// What belongs to the program that loads Mullion (its handles, windows and monitors, its clock and thread numbers) is
++// asked of that program: see mullion_host.h. What macOS has no equivalent of fails as Windows would let it fail.
++
++#include "windows_base.h"
++
++typedef int64_t LONG64;
++typedef LONG_PTR LRESULT, LPARAM;
++typedef UINT_PTR WPARAM;
++typedef void *HHOOK;
++typedef void *HWINEVENTHOOK;
++typedef intptr_t (*FARPROC)(void);
++typedef DWORD ACCESS_MASK;
++
++#define CALLBACK
++#define DECLSPEC_IMPORT
++#define INFINITE 0xffffffff
++#define ERROR_SUCCESS 0
++#define ERROR_NOT_SUPPORTED 50
++#define ERROR_ALREADY_EXISTS 183
++#define HRESULT_FROM_WIN32(x) ((HRESULT)(x) <= 0 ? (HRESULT)(x) : (HRESULT)(((x) & 0xffff) | 0x80070000))
++
++typedef struct SYSTEM_INFO {
++  DWORD dwPageSize;
++  DWORD dwNumberOfProcessors;
++  DWORD dwAllocationGranularity;
++} SYSTEM_INFO;
++
++typedef struct FILETIME {
++  DWORD dwLowDateTime;
++  DWORD dwHighDateTime;
++} FILETIME;
++
++typedef struct MEMORY_BASIC_INFORMATION {
++  PVOID BaseAddress;
++  PVOID AllocationBase;
++  SIZE_T RegionSize;
++  DWORD State;
++  DWORD Protect;
++} MEMORY_BASIC_INFORMATION;
++
++typedef struct MSG {
++  HWND hwnd;
++  UINT message;
++  WPARAM wParam;
++  LPARAM lParam;
++  DWORD time;
++  POINT pt;
++} MSG;
++
++typedef struct BITMAPINFOHEADER {
++  DWORD biSize;
++  LONG biWidth;
++  LONG biHeight;
++  WORD biPlanes;
++  WORD biBitCount;
++  DWORD biCompression;
++  DWORD biSizeImage;
++  LONG biXPelsPerMeter;
++  LONG biYPelsPerMeter;
++  DWORD biClrUsed;
++  DWORD biClrImportant;
++} BITMAPINFOHEADER;
++
++typedef struct BITMAPINFO {
++  BITMAPINFOHEADER bmiHeader;
++  DWORD bmiColors[1];
++} BITMAPINFO;
++
++#define BI_RGB 0
++#define DIB_RGB_COLORS 0
++#define COLORONCOLOR 3
++#define SRCCOPY 0x00cc0020
++#define DCX_CACHE 2
++
++#define CCHDEVICENAME 32
++#define GA_ROOT 2
++#define SM_CXSCREEN 0
++#define SM_CYSCREEN 1
++#define SM_CMONITORS 80
++#define MONITOR_DEFAULTTOPRIMARY 1
++#define MONITOR_DEFAULTTONEAREST 2
++#define DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 ((HANDLE)(intptr_t)-4)
++
++#define WM_SYSKEYDOWN 0x0104
++#define VK_RETURN 0x0d
++#define PM_REMOVE 1
++#define HC_ACTION 0
++#define WH_GETMESSAGE 3
++#define OBJID_WINDOW 0
++#define EVENT_SYSTEM_MINIMIZESTART 0x0016
++#define EVENT_SYSTEM_MINIMIZEEND 0x0017
++#define WINEVENT_INCONTEXT 4
++
++#define GWL_STYLE (-16)
++#define GWL_EXSTYLE (-20)
++#define CP_UTF8 65001
++
++#define THREAD_PRIORITY_LOWEST (-2)
++#define THREAD_PRIORITY_BELOW_NORMAL (-1)
++#define THREAD_PRIORITY_NORMAL 0
++#define THREAD_PRIORITY_ABOVE_NORMAL 1
++#define THREAD_PRIORITY_HIGHEST 2
++#define THREAD_PRIORITY_TIME_CRITICAL 15
++
++#define MEM_COMMIT 0x1000
++#define MEM_RESERVE 0x2000
++#define MEM_RELEASE 0x8000
++#define MEM_WRITE_WATCH 0x200000
++#define PAGE_NOACCESS 1
++#define PAGE_READONLY 2
++#define PAGE_READWRITE 4
++#define PAGE_GUARD 0x100
++#define FILE_MAP_WRITE 2
++#define FILE_MAP_READ 4
++#define FILE_MAP_ALL_ACCESS 0xf001f
++#define GENERIC_ALL 0x10000000
++
++#define GET_MODULE_HANDLE_EX_FLAG_PIN 1
++#define GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT 2
++#define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 4
++
++typedef struct TP_WAIT *PTP_WAIT;
++typedef void *PTP_CALLBACK_INSTANCE;
++typedef DWORD TP_WAIT_RESULT;
++typedef void (*PTP_WAIT_CALLBACK)(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WAIT wait, TP_WAIT_RESULT result);
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++#pragma GCC visibility push(hidden)
++
++// errors
++DWORD GetLastError(void);
++void SetLastError(DWORD error);
++
++// time
++BOOL QueryPerformanceCounter(LARGE_INTEGER *count);
++BOOL QueryPerformanceFrequency(LARGE_INTEGER *frequency);
++ULONGLONG GetTickCount64(void);
++void GetSystemTimeAsFileTime(FILETIME *time);
++void Sleep(DWORD milliseconds);
++
++// threads and the process
++HANDLE GetCurrentThread(void);
++DWORD GetCurrentThreadId(void);
++BOOL SetThreadPriority(HANDLE thread, int priority);
++HANDLE GetCurrentProcess(void);
++DWORD GetCurrentProcessId(void);
++BOOL ProcessIdToSessionId(DWORD process, DWORD *session);
++void GetSystemInfo(SYSTEM_INFO *info);
++
++// events, semaphores and waits
++HANDLE CreateEventW(const SECURITY_ATTRIBUTES *attributes, BOOL manual_reset, BOOL signaled, LPCWSTR name);
++BOOL SetEvent(HANDLE event);
++HANDLE CreateSemaphoreW(const SECURITY_ATTRIBUTES *attributes, LONG count, LONG maximum, LPCWSTR name);
++BOOL ReleaseSemaphore(HANDLE semaphore, LONG count, LONG *previous);
++DWORD WaitForSingleObject(HANDLE handle, DWORD milliseconds);
++BOOL DuplicateHandle(HANDLE from_process, HANDLE handle, HANDLE to_process, HANDLE *copy, DWORD access, BOOL inherit,
++                     DWORD options);
++BOOL CloseHandle(HANDLE handle);
++PTP_WAIT CreateThreadpoolWait(PTP_WAIT_CALLBACK callback, void *context, void *environment);
++void SetThreadpoolWait(PTP_WAIT wait, HANDLE handle, void *timeout);
++
++// memory
++void *VirtualAlloc(void *address, SIZE_T size, DWORD type, DWORD protection);
++BOOL VirtualFree(void *address, SIZE_T size, DWORD type);
++SIZE_T VirtualQuery(const void *address, MEMORY_BASIC_INFORMATION *info, SIZE_T size);
++
++// memory shared between processes by name or handle: refused
++HANDLE CreateFileMappingA(HANDLE file, const SECURITY_ATTRIBUTES *attributes, DWORD protection, DWORD size_high,
++                          DWORD size_low, LPCSTR name);
++HANDLE CreateFileMappingW(HANDLE file, const SECURITY_ATTRIBUTES *attributes, DWORD protection, DWORD size_high,
++                          DWORD size_low, LPCWSTR name);
++HANDLE OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name);
++HANDLE OpenFileMappingW(DWORD access, BOOL inherit, LPCWSTR name);
++void *MapViewOfFile(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size);
++BOOL UnmapViewOfFile(const void *address);
++
++// text
++int WideCharToMultiByte(UINT code_page, DWORD flags, LPCWSTR wide, int wide_length, char *text, int size,
++                        LPCSTR unknown, BOOL *used_unknown);
++
++// modules: there are none by a Windows name, and this library stays loaded
++HMODULE GetModuleHandleA(LPCSTR name);
++HMODULE GetModuleHandleW(LPCWSTR name);
++BOOL GetModuleHandleExW(DWORD flags, LPCWSTR address, HMODULE *module);
++FARPROC GetProcAddress(HMODULE module, LPCSTR name);
++
++// windows and monitors
++BOOL GetClientRect(HWND window, RECT *rect);
++BOOL GetWindowRect(HWND window, RECT *rect);
++HWND GetAncestor(HWND window, UINT which);
++int MapWindowPoints(HWND from, HWND to, POINT *points, UINT count);
++BOOL IsIconic(HWND window);
++HWND GetDesktopWindow(void);
++LONG GetWindowLongW(HWND window, int index);
++HMONITOR MonitorFromWindow(HWND window, DWORD otherwise);
++HMONITOR MonitorFromPoint(POINT point, DWORD otherwise);
++int GetSystemMetrics(int index);
++HANDLE SetThreadDpiAwarenessContext(HANDLE context);
++DWORD GetWindowThreadProcessId(HWND window, DWORD *process);
++BOOL PostMessageW(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
++HHOOK SetWindowsHookExW(int hook, LRESULT (*procedure)(int, WPARAM, LPARAM), HINSTANCE module, DWORD thread);
++BOOL UnhookWindowsHookEx(HHOOK hook);
++LRESULT CallNextHookEx(HHOOK hook, int code, WPARAM wparam, LPARAM lparam);
++HWINEVENTHOOK SetWinEventHook(DWORD first, DWORD last, HMODULE module,
++                              void (*procedure)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD), DWORD process,
++                              DWORD thread, DWORD flags);
++BOOL UnhookWinEvent(HWINEVENTHOOK hook);
++
++// drawing into a window that has no Metal layer: no window here is one
++HDC GetDCEx(HWND window, HANDLE region, DWORD flags);
++int ReleaseDC(HWND window, HDC dc);
++int SetStretchBltMode(HDC dc, int mode);
++int StretchDIBits(HDC dc, int x, int y, int width, int height, int from_x, int from_y, int from_width, int from_height,
++                  const void *bits, const BITMAPINFO *info, UINT usage, DWORD operation);
++
++#pragma GCC visibility pop
++#ifdef __cplusplus
++}
++#endif
++
++#define CreateEvent CreateEventW
++#define CreateSemaphore CreateSemaphoreW
++#define GetModuleHandle GetModuleHandleA
++
++#define ARRAYSIZE(a) (sizeof(a) / sizeof(*(a)))
++#define MAKEFOURCC(a, b, c, d) ((DWORD)(BYTE)(a) | (DWORD)(BYTE)(b) << 8 | (DWORD)(BYTE)(c) << 16 | (DWORD)(BYTE)(d) << 24)
++#define WIDE(text) u##text
++
++#ifdef __cplusplus
++inline size_t
++wcslen(const WCHAR *text) {
++  size_t length = 0;
++  while (text[length])
++    length++;
++  return length;
++}
++#endif
+diff --git a/include/native/windows/wingdi.h b/include/native/windows/wingdi.h
+new file mode 100644
+index 0000000..0b40282
+--- /dev/null
++++ b/include/native/windows/wingdi.h
+@@ -0,0 +1,3 @@
++#pragma once
++
++#include "windows.h"
+diff --git a/include/native/windows/winuser.h b/include/native/windows/winuser.h
+new file mode 100644
+index 0000000..0b40282
+--- /dev/null
++++ b/include/native/windows/winuser.h
+@@ -0,0 +1,3 @@
++#pragma once
++
++#include "windows.h"
+diff --git a/meson.build b/meson.build
+index 0b35fc5..bf61900 100644
+--- a/meson.build
++++ b/meson.build
+@@ -157,6 +157,12 @@ hexdump_generator = generator(xxd,
+ 
+ mullion_debug = get_option('mullion_debug')
+ 
++if not mullion_crossbuild
++# methods that return a structure get a pointer to it as an argument, as Windows' calling convention passes one: the
++# same call for every caller, whatever its language or processor
++add_project_arguments('-DWIDL_EXPLICIT_AGGREGATE_RETURNS', language: 'cpp')
++endif
++
+ if mullion_debug
+ add_project_arguments('-DMULLION_DEBUG=1', language: 'cpp')
+ endif
+diff --git a/src/d3d12/d3d12.cpp b/src/d3d12/d3d12.cpp
+index b31553e..aa61d95 100644
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -106,6 +106,9 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
+ // Shader Model 6.8 (1.613, CheckFeatureSupport D3D12_FEATURE_SHADER_MODEL) and Tier 4 tiled resources (1.616,
+ // D3D12_FEATURE_D3D12_OPTIONS). 618's shader cache control is E_NOTIMPL here and 619's Shader Model 6.9 is not
+ // reported, so neither is claimed
++#ifndef _WIN32
++#define __declspec(attribute)
++#endif
+ extern "C" __declspec(dllexport) const UINT D3D12SDKVersion = 616;
+ 
+ static const GUID CLSID_D3D12SDKConfiguration = {
+@@ -283,6 +286,7 @@ D3D12EnableExperimentalFeatures(UINT NumFeatures, const IID *pIIDs, void *pConfi
+   return S_OK;
+ }
+ 
++#ifdef _WIN32
+ BOOL WINAPI
+ DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+   if (reason != DLL_PROCESS_ATTACH)
+@@ -291,5 +295,6 @@ DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+   DisableThreadLibraryCalls(instance);
+   return TRUE;
+ }
++#endif
+ 
+ } // namespace mullion
+\ No newline at end of file
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 7c68589..894ab18 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -126,11 +126,11 @@ HRESULT CreateLibraryRootSignature(
+ // subobject types
+ struct LibrarySubobject {
+   D3D12_STATE_SUBOBJECT_TYPE type;
+-  std::wstring name;
++  wide_string name;
+   // a root signature, serialized
+   std::span<const uint8_t> bytes;
+   // an association's subobject, then its exports; a hit group's any hit, closest hit and intersection shaders
+-  std::vector<std::wstring> names;
++  std::vector<wide_string> names;
+   // a shader config's payload and attribute sizes, a pipeline config's depth and flags, or state object flags
+   uint32_t values[2]{};
+ };
+diff --git a/src/d3d12/d3d12_device_child.hpp b/src/d3d12/d3d12_device_child.hpp
+index cc673bd..0647178 100644
+--- a/src/d3d12/d3d12_device_child.hpp
++++ b/src/d3d12/d3d12_device_child.hpp
+@@ -25,7 +25,7 @@
+ #include <mutex>
+ #include <vector>
+ 
+-#if defined(__MINGW32__)
++#if defined(__MINGW32__) || !defined(_WIN32)
+ 
+ const GUID kWKPDID_D3DDebugObjectNameW = {0x4cca5fd8, 0x921f, 0x42c8, 0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41};
+ 
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index 495ef0a..15ac3b5 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -211,7 +211,7 @@ class MTLD3D12PipelineLibrary : public MTLD3D12DeviceChild<ID3D12PipelineLibrary
+     std::vector<Sha1Digest> shaders;
+   };
+   mullion::mutex mutex_;
+-  std::map<std::wstring, Entry, std::less<>> entries_;
++  std::map<wide_string, Entry, std::less<>> entries_;
+   PipelineShaderCache shaders_;
+ 
+   SIZE_T
+@@ -323,10 +323,10 @@ public:
+       }
+       if (length > (size - offset) / sizeof(WCHAR))
+         return FAIL(E_INVALIDARG);
+-      std::wstring name(length, L'\0');
++      wide_string name(length, WCHAR(0));
+       memcpy(name.data(), data + offset, length * sizeof(WCHAR));
+       offset += length * sizeof(WCHAR);
+-      if (name.find(L'\0') != std::wstring::npos || !entries_.try_emplace(std::move(name), std::move(entry)).second)
++      if (name.find(WCHAR(0)) != wide_string::npos || !entries_.try_emplace(std::move(name), std::move(entry)).second)
+         return FAIL(E_INVALIDARG);
+     }
+     return S_OK;
+@@ -353,7 +353,7 @@ public:
+     std::lock_guard lock(mutex_);
+     try {
+       auto state = static_cast<MTLD3D12PipelineState *>(pipeline);
+-      if (entries_.contains(name ? name : L""))
++      if (entries_.contains(name ? name : WIDE("")))
+         return FAIL(E_INVALIDARG);
+       Entry entry{state->library_key, state, {}};
+       std::lock_guard shader_lock(state->shader_mutex);
+@@ -361,7 +361,7 @@ public:
+         data = shaders_.try_emplace(key, data).first->second;
+         entry.shaders.push_back(key);
+       }
+-      entries_.emplace(name ? name : L"", std::move(entry));
++      entries_.emplace(name ? name : WIDE(""), std::move(entry));
+       return S_OK;
+     } catch (const std::bad_alloc &) {
+       return FAIL(E_OUTOFMEMORY);
+diff --git a/src/d3d12/d3d12_state_object.cpp b/src/d3d12/d3d12_state_object.cpp
+index 648a90a..e35b2e2 100644
+--- a/src/d3d12/d3d12_state_object.cpp
++++ b/src/d3d12/d3d12_state_object.cpp
+@@ -28,11 +28,11 @@ namespace mullion {
+ namespace {
+ 
+ // the name a library's function exports under: "name" of the C++ mangling "\x01?name@@..."
+-std::wstring
++wide_string
+ ExportName(std::string_view function) {
+   if (function.starts_with("\x01?"))
+     function = function.substr(2, function.find("@@") - 2);
+-  return std::wstring(function.begin(), function.end());
++  return wide_string(function.begin(), function.end());
+ }
+ 
+ // a DXIL library. its conversion state is made when a conversion first asks for it: a state object whose shaders are
+@@ -191,7 +191,7 @@ ReadSubobjects(const D3D12_SHADER_BYTECODE &library) {
+   }
+   // a string is its offset in the string part
+   auto string = [&](uint32_t offset) {
+-    std::wstring name;
++    wide_string name;
+     for (auto at = offset; at < parts[Strings].size() && parts[Strings][at]; at++)
+       name.push_back(parts[Strings][at]);
+     return name;
+@@ -249,7 +249,7 @@ namespace {
+ 
+ // a hit group: its name, and the names of its closest hit, any hit and intersection shaders, empty for none
+ struct HitGroup {
+-  std::wstring name, imports[3];
++  wide_string name, imports[3];
+ };
+ 
+ // how an association of a subobject with exports was made, the weakest first ("Subobject association behavior"):
+@@ -264,12 +264,12 @@ struct Association {
+   ID3D12RootSignature *root;
+   Strength strength;
+   // the export, or none for every export of the scope
+-  std::wstring name;
++  wide_string name;
+   // the scopes of one without an export: the library whose subobjects made it, and the collection it was made in
+   const RayLibrary *library;
+   const void *collection;
+   // an unresolved library subobject (DXR "Explicit associations": the subobject need not "be visible yet")
+-  std::wstring subobject;
++  wide_string subobject;
+   std::pair<uint32_t, uint32_t> values{};
+ };
+ 
+@@ -385,8 +385,8 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject,
+   D3D12_STATE_OBJECT_TYPE type_ = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+   uint32_t flags_ = 0;
+   // every shader the state object has seen, by name, for the hit groups that import them
+-  std::unordered_map<std::wstring, RayShader> shaders_;
+-  std::unordered_map<std::wstring, RayExport> exports_;
++  std::unordered_map<wide_string, RayShader> shaders_;
++  std::unordered_map<wide_string, RayExport> exports_;
+   std::vector<Com<MTLD3D12RootSignature, false>> root_signatures_;
+   D3D12_RAYTRACING_PIPELINE_CONFIG1 pipeline_config_{};
+   std::optional<std::pair<uint32_t, uint32_t>> configurations_[SubobjectKinds - ShaderConfig];
+@@ -400,8 +400,8 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject,
+   std::vector<Association> deferred_associations_;
+   // the libraries' definitions by their subobjects' names, and the names of all their subobjects: an association
+   // may name one of another scope
+-  std::unordered_map<std::wstring, Association> library_definitions_;
+-  std::unordered_set<std::wstring> library_names_;
++  std::unordered_map<wide_string, Association> library_definitions_;
++  std::unordered_set<wide_string> library_names_;
+ 
+   struct Pipeline {
+     WMT::Reference<WMT::ComputePipelineState> pipeline;
+@@ -422,17 +422,17 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject,
+   template <typename Value>
+   static void
+   Export(
+-      const std::unordered_map<std::wstring, Value> &all, std::span<const D3D12_EXPORT_DESC> exports,
+-      std::unordered_map<std::wstring, Value> &out
++      const std::unordered_map<wide_string, Value> &all, std::span<const D3D12_EXPORT_DESC> exports,
++      std::unordered_map<wide_string, Value> &out
+   ) {
+     if (exports.empty())
+       out.insert(all.begin(), all.end());
+     for (auto &desc : exports) {
+-      std::wstring name = desc.Name;
++      wide_string name = desc.Name;
+       // a mangled name exports as the function it mangles
+       auto found = all.find(ExportName(std::string(name.begin(), name.end())));
+       if (desc.ExportToRename) {
+-        std::wstring source = desc.ExportToRename;
++        wide_string source = desc.ExportToRename;
+         found = all.find(ExportName(std::string(source.begin(), source.end())));
+       } else {
+         name = found == all.end() ? name : found->first;
+@@ -468,7 +468,7 @@ class MTLD3D12StateObjectImpl : public MTLD3D12DeviceChild<MTLD3D12StateObject,
+         listed.emplace_back(name, info);
+       StoreRayShaders(cache, library->digest, listed);
+     }
+-    std::unordered_map<std::wstring, RayShader> shaders;
++    std::unordered_map<wide_string, RayShader> shaders;
+     for (auto &[name, info] : listed)
+       shaders.insert({ExportName(name), {library, name, info}});
+     Export(shaders, {desc.pExports, desc.NumExports}, shaders_);
+@@ -745,7 +745,7 @@ public:
+             root_signatures_.end(), collection->root_signatures_.begin(), collection->root_signatures_.end()
+         );
+         // what it left for this state object: its hit groups, as the exports take them, and its associations
+-        std::unordered_map<std::wstring, HitGroup> groups, taken;
++        std::unordered_map<wide_string, HitGroup> groups, taken;
+         for (auto &group : collection->deferred_hit_groups_)
+           groups[group.name] = group;
+         Export(groups, {desc.pExports, desc.NumExports}, taken);
+@@ -769,7 +769,7 @@ public:
+       }
+       case D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP: {
+         auto &group = *(const D3D12_HIT_GROUP_DESC *)subobject.pDesc;
+-        auto name = [](const WCHAR *import) { return std::wstring(import ? import : L""); };
++        auto name = [](const WCHAR *import) { return wide_string(import ? import : WIDE("")); };
+         hit_groups.push_back(
+             {group.HitGroupExport,
+              {name(group.ClosestHitShaderImport), name(group.AnyHitShaderImport), name(group.IntersectionShaderImport)}}
+@@ -844,7 +844,7 @@ public:
+     }
+     // an association of a library's subobject: one of a library's own (`library`), or the state object's. a
+     // subobject no library defines here waits under its name
+-    auto associate = [&](const RayLibrary *library, const std::wstring &name, std::span<const std::wstring> exports) {
++    auto associate = [&](const RayLibrary *library, const wide_string &name, std::span<const wide_string> exports) {
+       auto found = library_definitions.find(name);
+       if (found == library_definitions.end() && library_names_.count(name))
+         return;
+@@ -861,7 +861,7 @@ public:
+         associations.push_back(made);
+       }
+     };
+-    std::unordered_set<std::wstring> library_associated;
++    std::unordered_set<wide_string> library_associated;
+     for (auto &[library, subobject] : library_subobjects)
+       if (subobject.type == D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION) {
+         associate(library, subobject.names[0], std::span(subobject.names).subspan(1));
+@@ -874,7 +874,7 @@ public:
+     for (auto &subobject : subobjects)
+       if (subobject.Type == D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION) {
+         auto &association = *(const D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION *)subobject.pDesc;
+-        std::vector<std::wstring> exports(association.pExports, association.pExports + association.NumExports);
++        std::vector<wide_string> exports(association.pExports, association.pExports + association.NumExports);
+         associate(nullptr, association.SubobjectToAssociate, exports);
+       }
+     // DXR "Explicit associations": an executable state object needs both ends of an association resolved
+@@ -915,7 +915,7 @@ public:
+     // state object's associations "do not override any existing associations in contained collections". one of its
+     // own that names the shader is a conflict with one of the collection's that does, and stands where the
+     // collection gave the shader only a default
+-    auto resolve = [&](SubobjectKind of, const std::wstring &name, const RayShader &shader, const std::wstring *group) {
++    auto resolve = [&](SubobjectKind of, const wide_string &name, const RayShader &shader, const wide_string *group) {
+       auto source = ExportName(shader.function);
+       const Association *best[2] = {};
+       auto applies = [&](const Association &a) {
+@@ -959,7 +959,7 @@ public:
+       }
+       return outer->name.empty() ? inner : outer;
+     };
+-    auto validate = [&](const std::wstring &name, const RayShader &shader, const std::wstring *group, bool inherited) {
++    auto validate = [&](const wide_string &name, const RayShader &shader, const wide_string *group, bool inherited) {
+       // DXR "Subobject association requirements": shader and pipeline configs are required and matching for all exports
+       for (unsigned of = ShaderConfig; of < SubobjectKinds; of++) {
+         auto config = resolve((SubobjectKind)of, name, shader, group);
+@@ -976,7 +976,7 @@ public:
+         configuration((SubobjectKind)of, config->values);
+       }
+     };
+-    auto function = [&](RayExport &to, unsigned index, const std::wstring &name, const std::wstring *group) {
++    auto function = [&](RayExport &to, unsigned index, const wide_string &name, const wide_string *group) {
+       auto shader = shaders_.find(name);
+       if (shader == shaders_.end()) {
+         if (!deferred_) {
+@@ -1121,13 +1121,13 @@ public:
+   // itself has no size, nor has another shader a part
+   UINT64 STDMETHODCALLTYPE
+   GetShaderStackSize(const WCHAR *pExportName) {
+-    std::wstring name = pExportName;
++    wide_string name = pExportName;
+     unsigned index = 0;
+-    auto at = name.find(L"::");
+-    bool part = at != std::wstring::npos;
++    auto at = name.find(WIDE("::"));
++    bool part = at != wide_string::npos;
+     if (part) {
+-      const std::wstring_view parts[] = {L"closesthit", L"anyhit", L"intersection"};
+-      index = std::find(std::begin(parts), std::end(parts), std::wstring_view(name).substr(at + 2)) - parts;
++      const wide_string_view parts[] = {WIDE("closesthit"), WIDE("anyhit"), WIDE("intersection")};
++      index = std::find(std::begin(parts), std::end(parts), wide_string_view(name).substr(at + 2)) - parts;
+       name.resize(at);
+     }
+     auto found = exports_.find(name);
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 820ad50..dcad18d 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -710,7 +710,7 @@ public:
+         std::vector<TextureViewRef> retired;
+         storage->rename(std::move(reused), retired);
+         // a capture names it by its new owner, or by none
+-        LabelForCapture(storage->current()->texture().handle, L"");
++        LabelForCapture(storage->current()->texture().handle, WIDE(""));
+       } else
+         storage->rename(pTexture ? storage->wrap(WMT::Reference<WMT::Texture>(adopted), texture_info, pTexture->flags)
+                         : pHeap ? storage->allocate(flags, pHeap->heap, offset) : storage->allocate(flags));
+@@ -1033,8 +1033,9 @@ public:
+     // that OpenSharedHandleByName and OpenSharedResourceByName find the share: "Creation fails if the name is already
+     // used" (IDXGIResource1::CreateSharedHandle)
+     if (name && !share_->published_name && share_->carrier) {
+-      swprintf(share_->carrier->data.published_name, MAX_PATH + 1, L"%s", name);
+-      swprintf(share_->data.published_name, MAX_PATH + 1, L"%s", name);
++      size_t size = sizeof(WCHAR) * (wcslen(name) + 1);
++      memcpy(share_->carrier->data.published_name, name, size);
++      memcpy(share_->data.published_name, name, size);
+       SECURITY_ATTRIBUTES internal = {sizeof(internal), nullptr, FALSE};
+       if (attributes)
+         internal = *attributes;
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index 02a1a78..8487381 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -36,7 +36,8 @@ d3d12core_dll = shared_library('d3d12core', d3d12_src,
+   link_depends        : [ d3d12_link_depends ],
+ )
+ 
+-# the loader applications link to
++# the loader applications link to. a native build has none: a program there takes the functions from the core
++if mullion_crossbuild
+ d3d12_dll = shared_library('d3d12', 'd3d12_loader.cpp',
+   name_prefix         : '',
+   link_with           : [ d3d12core_dll ],
+@@ -49,6 +50,7 @@ d3d12_dep = declare_dependency(
+   link_with           : [ d3d12_dll ],
+   include_directories : [ mullion_include_path, include_directories('.') ],
+ )
++endif
+ 
+ if wine_builtin_dll
+ foreach dll : [ d3d12_dll, d3d12core_dll ]
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+index 84f3856..3db876f 100644
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -130,7 +130,7 @@ class StatusNotifications {
+     alignas(UNICODE_STRING) char info[512];
+     auto &name = *(UNICODE_STRING *)info;
+     return target.event && query(target.event, 2, info, sizeof(info), nullptr) >= 0 &&
+-           std::wstring_view(name.Buffer, name.Length / sizeof(WCHAR)) == L"Event";
++           wide_string_view(name.Buffer, name.Length / sizeof(WCHAR)) == WIDE("Event");
+   }
+ 
+ public:
+diff --git a/src/dxgi/dxgi_swapchain_settings.hpp b/src/dxgi/dxgi_swapchain_settings.hpp
+index 4bf393f..fe516ba 100644
+--- a/src/dxgi/dxgi_swapchain_settings.hpp
++++ b/src/dxgi/dxgi_swapchain_settings.hpp
+@@ -1,7 +1,9 @@
+ #pragma once
+ 
+ #include "dxgi1_3.h"
++#include "log/log.hpp"
+ #include "mullion_presenter.hpp"
++#include <mutex>
+ #include <vector>
+ 
+ namespace mullion {
+@@ -13,6 +15,7 @@ PresentCopies(const DXGI_PRESENT_PARAMETERS *parameters, UINT width, UINT height
+   std::vector<PresentCopy> copies;
+   if (!parameters || !parameters->DirtyRectsCount || !parameters->pDirtyRects)
+     return copies;
++#ifdef _WIN32
+   HRGN kept = CreateRectRgn(0, 0, width, height), scrolled = CreateRectRgn(0, 0, 0, 0);
+   for (UINT i = 0; i < parameters->DirtyRectsCount; i++) {
+     HRGN dirty = CreateRectRgnIndirect(&parameters->pDirtyRects[i]);
+@@ -37,6 +40,11 @@ PresentCopies(const DXGI_PRESENT_PARAMETERS *parameters, UINT width, UINT height
+         copies.push_back({reinterpret_cast<RECT *>(rects->Buffer)[i], from});
+     DeleteObject(region);
+   }
++#else
++  // a native build has no GDI regions: the whole frame is taken as new
++  static std::once_flag told;
++  std::call_once(told, [] { WARN("Present1: dirty rectangles are not supported, whole frames are shown"); });
++#endif
+   return copies;
+ }
+ 
+diff --git a/src/meson.build b/src/meson.build
+index 3223d5c..26f46f8 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -9,8 +9,11 @@ endif
+ 
+ subdir('mullion')
+ subdir('dxgi')
++# a native build has Direct3D 12 only: Direct3D 10 and 11 use Windows functions it has no stand-ins for
++if mullion_crossbuild
+ subdir('d3d11')
+ subdir('d3d10')
++endif
+ 
+ if get_option('enable_d3d12')
+ subdir('d3d12')
+diff --git a/src/mullion/mullion_diag.hpp b/src/mullion/mullion_diag.hpp
+index 3e9667e..cd63205 100644
+--- a/src/mullion/mullion_diag.hpp
++++ b/src/mullion/mullion_diag.hpp
+@@ -5,6 +5,7 @@
+ #include "thread.hpp"
+ #include "log/log.hpp"
+ #include "log/trace.hpp"
++#include <windows.h>
+ #include <algorithm>
+ #include <atomic>
+ #include <string_view>
+diff --git a/src/mullion/mullion_fence.cpp b/src/mullion/mullion_fence.cpp
+index 54b8ceb..d211447 100644
+--- a/src/mullion/mullion_fence.cpp
++++ b/src/mullion/mullion_fence.cpp
+@@ -279,6 +279,29 @@ openHandleByName(const WCHAR *name, DWORD access, HANDLE *handle) {
+   return S_OK;
+ }
+ 
++#else
++
++// a native build shares no fence with another process: a fence made as shared works in this one, and has no handle
++bool
++shareEvent(WMT::SharedEvent, char (&)[54]) {
++  return true;
++}
++
++HRESULT
++shareHandle(WMT::SharedEvent, const char (&)[54], const SECURITY_ATTRIBUTES *, const WCHAR *, HANDLE *) {
++  return E_NOTIMPL;
++}
++
++WMT::Reference<WMT::SharedEvent>
++openSharedEvent(WMT::Device, HANDLE, char (&)[54]) {
++  return {};
++}
++
++HRESULT
++openHandleByName(const WCHAR *, DWORD, HANDLE *) {
++  return E_NOTIMPL;
++}
++
+ #endif
+ 
+ }; // namespace mullion
+\ No newline at end of file
+diff --git a/src/mullion/mullion_fence.hpp b/src/mullion/mullion_fence.hpp
+index 6c5cc82..40ac443 100644
+--- a/src/mullion/mullion_fence.hpp
++++ b/src/mullion/mullion_fence.hpp
+@@ -91,7 +91,6 @@ private:
+   mullion::thread event_listener_thread_;
+ };
+ 
+-#ifdef _WIN32
+ // sharing of fences (ID3D11Fence and ID3D12Fence, CreateSharedHandle): `name` is the registered name of the event's
+ // mach port, false if one cannot be made
+ bool shareEvent(WMT::SharedEvent event, char (&name)[54]);
+@@ -102,6 +101,5 @@ HRESULT shareHandle(WMT::SharedEvent event, const char (&event_name)[54], const
+ WMT::Reference<WMT::SharedEvent> openSharedEvent(WMT::Device mtl, HANDLE handle, char (&event_name)[54]);
+ // a new NT handle to what is shared under `name` among the session's objects
+ HRESULT openHandleByName(const WCHAR *name, DWORD access, HANDLE *handle);
+-#endif
+ 
+ }; // namespace mullion
+diff --git a/src/nativemetal/meson.build b/src/nativemetal/meson.build
+index 5812d48..6c71e1f 100644
+--- a/src/nativemetal/meson.build
++++ b/src/nativemetal/meson.build
+@@ -2,6 +2,8 @@ winemetal_src = [
+   '../winemetal/winemetal_thunks.c',
+   '../winemetal/unix/winemetal_unix.c',
+   '../winemetal/unix/cache.c',
++  '../util/native/windows_functions.cpp',
++  '../util/util_string.cpp',
+ ]
+ winemetal_link_depends = []
+ 
+diff --git a/src/util/meson.build b/src/util/meson.build
+index a58e64a..1724466 100644
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -30,6 +30,7 @@ if not mullion_crossbuild
+     'wsi_monitor_headless.cpp',
+     'wsi_window_headless.cpp',
+     'wsi_platform_darwin.cpp',
++    'native/windows_functions.cpp',
+   ])
+ else
+   util_src += files([
+diff --git a/src/util/native/mullion_host.h b/src/util/native/mullion_host.h
+new file mode 100644
+index 0000000..ca5dceb
+--- /dev/null
++++ b/src/util/native/mullion_host.h
+@@ -0,0 +1,80 @@
++#pragma once
++
++// What a native macOS build of Mullion asks the program that loads it.
++//
++// Without Wine, the windows, monitors and handles a Direct3D program works with are the program's own. It answers for
++// them by exporting the functions below from its executable. Each is looked up by name when it is first needed; where
++// the program does not have it, the answer given in brackets holds, which is enough to render without a window.
++//
++// Windows, monitors and handles are the values the program itself uses as HWND, HMONITOR and HANDLE. A function that
++// returns int returns 0 for one it does not know. Any thread of Mullion's may call any of them.
++//
++// The Metal layer of a window is asked for as Wine's Mac driver is (get_win_data, release_win_data,
++// macdrv_view_create_metal_view, macdrv_view_get_metal_layer, macdrv_view_release_metal_view; winemetal_unix.c).
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// ---- events and semaphores: all of them or none [Mullion makes its own, which only Mullion can wait on] ----
++
++void *mullion_host_create_event(int manual_reset, int signaled);
++int mullion_host_set_event(void *handle);
++void *mullion_host_create_semaphore(int32_t count, int32_t maximum);
++int mullion_host_release_semaphore(void *handle, int32_t count, int32_t *previous);
++// 0 (WAIT_OBJECT_0), 0x102 (WAIT_TIMEOUT) or 0xffffffff (WAIT_FAILED); 0xffffffff milliseconds is for ever
++uint32_t mullion_host_wait(void *handle, uint32_t milliseconds);
++void *mullion_host_duplicate_handle(void *handle);
++int mullion_host_close_handle(void *handle);
++
++// ---- threads and time ----
++
++// the calling thread's Windows id [macOS's]
++uint32_t mullion_host_thread_id(void);
++// QueryPerformanceCounter in nanoseconds: frame statistics are given in it [macOS's uptime clock]
++uint64_t mullion_host_nanoseconds(void);
++
++// ---- windows ----
++
++// the size of what the window draws, in pixels [1024 x 1024]
++int mullion_host_window_size(void *window, uint32_t *width, uint32_t *height);
++// [never]
++int mullion_host_window_minimized(void *window);
++// [the first monitor]
++void *mullion_host_window_monitor(void *window);
++
++// ---- monitors [none] ----
++
++// the monitors, the primary one first; NULL past the last
++void *mullion_host_monitor(uint32_t index);
++// left, top, right and bottom on the desktop, in pixels
++int mullion_host_monitor_rect(void *monitor, int32_t rect[4]);
++// the monitor's mode `number`, counted from 0, or its current one for 0xffffffff
++int mullion_host_monitor_mode(void *monitor, uint32_t number, uint32_t *width, uint32_t *height, uint32_t *hertz);
++
++#ifdef __cplusplus
++}
++
++#include <dlfcn.h>
++
++namespace mullion::host {
++
++// the program's function of that name, or null
++template <typename Function>
++Function *
++Find(const char *name) {
++  return reinterpret_cast<Function *>(dlsym(RTLD_MAIN_ONLY, name));
++}
++
++} // namespace mullion::host
++
++// HOST(set_event)(handle) calls mullion_host_set_event; HOST(set_event) alone says whether the program has it
++#define HOST(function)                                                                                                 \
++  ([]() -> decltype(mullion_host_##function) * {                                                                       \
++    static const auto found = mullion::host::Find<decltype(mullion_host_##function)>("mullion_host_" #function);       \
++    return found;                                                                                                      \
++  }())
++
++#endif
+diff --git a/src/util/native/windows_functions.cpp b/src/util/native/windows_functions.cpp
+new file mode 100644
+index 0000000..74b3ed8
+--- /dev/null
++++ b/src/util/native/windows_functions.cpp
+@@ -0,0 +1,519 @@
++// The Windows functions Mullion's code calls, for a native macOS build (include/native/windows/windows_functions.h).
++
++#include "mullion_host.h"
++#include "../util_string.hpp"
++#include <windows.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++#include <pthread.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++
++namespace {
++
++thread_local DWORD last_error = 0;
++
++template <typename T>
++T
++Fail(T result, DWORD error) {
++  last_error = error;
++  return result;
++}
++
++// an event or a semaphore of Mullion's own, for a program that has no handles for it
++struct WaitObject {
++  std::mutex mutex;
++  std::condition_variable changed;
++  int64_t count;       // an event's is 0 or 1
++  int64_t maximum;
++  bool manual_reset;   // a wait leaves it as it is
++  std::atomic<int> references = 1;
++};
++
++WaitObject *
++Make(int64_t count, int64_t maximum, bool manual_reset) {
++  auto object = new WaitObject;
++  object->count = count;
++  object->maximum = maximum;
++  object->manual_reset = manual_reset;
++  return object;
++}
++
++} // namespace
++
++extern "C" {
++
++DWORD
++GetLastError() {
++  return last_error;
++}
++
++void
++SetLastError(DWORD error) {
++  last_error = error;
++}
++
++// ---- time ----
++
++BOOL
++QueryPerformanceCounter(LARGE_INTEGER *count) {
++  count->QuadPart = HOST(nanoseconds) ? HOST(nanoseconds)() : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  return TRUE;
++}
++
++BOOL
++QueryPerformanceFrequency(LARGE_INTEGER *frequency) {
++  frequency->QuadPart = 1'000'000'000;
++  return TRUE;
++}
++
++ULONGLONG
++GetTickCount64() {
++  LARGE_INTEGER now;
++  QueryPerformanceCounter(&now);
++  return now.QuadPart / 1'000'000;
++}
++
++// 100 ns steps since 1601
++void
++GetSystemTimeAsFileTime(FILETIME *time) {
++  uint64_t steps = clock_gettime_nsec_np(CLOCK_REALTIME) / 100 + 116444736000000000;
++  *time = {DWORD(steps), DWORD(steps >> 32)};
++}
++
++void
++Sleep(DWORD milliseconds) {
++  std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
++}
++
++// ---- threads and the process ----
++
++HANDLE
++GetCurrentThread() {
++  return reinterpret_cast<HANDLE>(intptr_t(-2));
++}
++
++DWORD
++GetCurrentThreadId() {
++  if (HOST(thread_id))
++    return HOST(thread_id)();
++  uint64_t id = 0;
++  pthread_threadid_np(nullptr, &id);
++  return DWORD(id);
++}
++
++// Mullion gives its threads a macOS quality of service, which says the same (mullion_qos.hpp)
++BOOL
++SetThreadPriority(HANDLE, int) {
++  return TRUE;
++}
++
++HANDLE
++GetCurrentProcess() {
++  return reinterpret_cast<HANDLE>(intptr_t(-1));
++}
++
++DWORD
++GetCurrentProcessId() {
++  return getpid();
++}
++
++BOOL
++ProcessIdToSessionId(DWORD, DWORD *session) {
++  *session = 1;
++  return TRUE;
++}
++
++void
++GetSystemInfo(SYSTEM_INFO *info) {
++  *info = {DWORD(getpagesize()), std::thread::hardware_concurrency(), 65536};
++}
++
++// ---- events, semaphores and waits ----
++
++HANDLE
++CreateEventW(const SECURITY_ATTRIBUTES *, BOOL manual_reset, BOOL signaled, LPCWSTR) {
++  if (HOST(create_event))
++    return HOST(create_event)(manual_reset, signaled);
++  return Make(signaled ? 1 : 0, 1, manual_reset);
++}
++
++HANDLE
++CreateSemaphoreW(const SECURITY_ATTRIBUTES *, LONG count, LONG maximum, LPCWSTR) {
++  if (HOST(create_semaphore))
++    return HOST(create_semaphore)(count, maximum);
++  return Make(count, maximum, false);
++}
++
++BOOL
++SetEvent(HANDLE event) {
++  if (HOST(set_event))
++    return HOST(set_event)(event);
++  if (!event)
++    return Fail(FALSE, 6 /* ERROR_INVALID_HANDLE */);
++  auto object = static_cast<WaitObject *>(event);
++  {
++    std::lock_guard lock(object->mutex);
++    object->count = 1;
++  }
++  object->changed.notify_all();
++  return TRUE;
++}
++
++BOOL
++ReleaseSemaphore(HANDLE semaphore, LONG count, LONG *previous) {
++  if (HOST(release_semaphore))
++    return HOST(release_semaphore)(semaphore, count, previous);
++  if (!semaphore)
++    return Fail(FALSE, 6 /* ERROR_INVALID_HANDLE */);
++  auto object = static_cast<WaitObject *>(semaphore);
++  {
++    std::lock_guard lock(object->mutex);
++    if (count <= 0 || object->count + count > object->maximum)
++      return Fail(FALSE, 298 /* ERROR_TOO_MANY_POSTS */);
++    if (previous)
++      *previous = LONG(object->count);
++    object->count += count;
++  }
++  object->changed.notify_all();
++  return TRUE;
++}
++
++DWORD
++WaitForSingleObject(HANDLE handle, DWORD milliseconds) {
++  if (HOST(wait))
++    return HOST(wait)(handle, milliseconds);
++  if (!handle)
++    return Fail(DWORD(WAIT_FAILED), 6 /* ERROR_INVALID_HANDLE */);
++  auto object = static_cast<WaitObject *>(handle);
++  std::unique_lock lock(object->mutex);
++  auto signaled = [&] { return object->count > 0; };
++  if (milliseconds == INFINITE)
++    object->changed.wait(lock, signaled);
++  else if (!object->changed.wait_for(lock, std::chrono::milliseconds(milliseconds), signaled))
++    return WAIT_TIMEOUT;
++  if (!object->manual_reset)
++    object->count--;
++  return WAIT_OBJECT_0;
++}
++
++BOOL
++DuplicateHandle(HANDLE, HANDLE handle, HANDLE, HANDLE *copy, DWORD, BOOL, DWORD) {
++  if (HOST(duplicate_handle))
++    return (*copy = HOST(duplicate_handle)(handle)) != nullptr;
++  if (!(*copy = handle))
++    return Fail(FALSE, 6 /* ERROR_INVALID_HANDLE */);
++  static_cast<WaitObject *>(handle)->references++;
++  return TRUE;
++}
++
++BOOL
++CloseHandle(HANDLE handle) {
++  if (HOST(close_handle))
++    return HOST(close_handle)(handle);
++  if (!handle)
++    return Fail(FALSE, 6 /* ERROR_INVALID_HANDLE */);
++  auto object = static_cast<WaitObject *>(handle);
++  if (!--object->references)
++    delete object;
++  return TRUE;
++}
++
++// a wait of the thread pool's: one thread for each, which lasts as long as the process, as Mullion's own does
++struct TP_WAIT {
++  PTP_WAIT_CALLBACK callback;
++  void *context;
++  std::mutex mutex;
++  std::condition_variable armed;
++  HANDLE handle = nullptr;
++};
++
++PTP_WAIT
++CreateThreadpoolWait(PTP_WAIT_CALLBACK callback, void *context, void *) {
++  auto wait = new TP_WAIT{callback, context};
++  std::thread([wait] {
++    for (;;) {
++      HANDLE handle;
++      {
++        std::unique_lock lock(wait->mutex);
++        wait->armed.wait(lock, [&] { return wait->handle; });
++        handle = wait->handle;
++      }
++      if (WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0)
++        return;
++      {
++        std::lock_guard lock(wait->mutex);
++        wait->handle = nullptr;   // one callback for each SetThreadpoolWait
++      }
++      wait->callback(nullptr, wait->context, wait, WAIT_OBJECT_0);
++    }
++  }).detach();
++  return wait;
++}
++
++void
++SetThreadpoolWait(PTP_WAIT wait, HANDLE handle, void *) {
++  {
++    std::lock_guard lock(wait->mutex);
++    wait->handle = handle;
++  }
++  wait->armed.notify_one();
++}
++
++// ---- memory ----
++
++void *
++VirtualAlloc(void *address, SIZE_T size, DWORD, DWORD) {
++  // 64 KiB apart as on Windows, with the size in front for VirtualFree
++  if (address)
++    return Fail<void *>(nullptr, ERROR_NOT_SUPPORTED);
++  constexpr size_t kGranularity = 65536;
++  size_t length = (size + kGranularity - 1) / kGranularity * kGranularity;
++  mach_vm_address_t base = 0;
++  if (mach_vm_map(mach_task_self(), &base, length + kGranularity, kGranularity - 1, VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL,
++                  0, FALSE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) != KERN_SUCCESS)
++    return Fail<void *>(nullptr, 8 /* ERROR_NOT_ENOUGH_MEMORY */);
++  *reinterpret_cast<size_t *>(base) = length + kGranularity;
++  return reinterpret_cast<void *>(base + kGranularity);
++}
++
++BOOL
++VirtualFree(void *address, SIZE_T, DWORD) {
++  constexpr size_t kGranularity = 65536;
++  auto base = reinterpret_cast<mach_vm_address_t>(address) - kGranularity;
++  return mach_vm_deallocate(mach_task_self(), base, *reinterpret_cast<size_t *>(base)) == KERN_SUCCESS;
++}
++
++// a region of macOS's may hold several allocations side by side: AllocationBase is the region's own start
++SIZE_T
++VirtualQuery(const void *address, MEMORY_BASIC_INFORMATION *info, SIZE_T size) {
++  mach_vm_address_t start = reinterpret_cast<mach_vm_address_t>(address);
++  mach_vm_size_t length = 0;
++  vm_region_basic_info_data_64_t region;
++  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++  mach_port_t object = MACH_PORT_NULL;
++  if (size < sizeof(*info) ||
++      mach_vm_region(mach_task_self(), &start, &length, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&region),
++                     &count, &object) != KERN_SUCCESS ||
++      start > reinterpret_cast<mach_vm_address_t>(address))   // the next region: this address has none
++    return 0;
++  *info = {reinterpret_cast<void *>(start), reinterpret_cast<void *>(start), length, MEM_COMMIT,
++           DWORD(region.protection & VM_PROT_WRITE ? PAGE_READWRITE
++                 : region.protection & VM_PROT_READ ? PAGE_READONLY
++                                                    : PAGE_NOACCESS)};
++  return sizeof(*info);
++}
++
++HANDLE
++CreateFileMappingA(HANDLE, const SECURITY_ATTRIBUTES *, DWORD, DWORD, DWORD, LPCSTR) {
++  return Fail<HANDLE>(nullptr, ERROR_NOT_SUPPORTED);
++}
++
++HANDLE
++CreateFileMappingW(HANDLE, const SECURITY_ATTRIBUTES *, DWORD, DWORD, DWORD, LPCWSTR) {
++  return Fail<HANDLE>(nullptr, ERROR_NOT_SUPPORTED);
++}
++
++HANDLE
++OpenFileMappingA(DWORD, BOOL, LPCSTR) {
++  return Fail<HANDLE>(nullptr, ERROR_NOT_SUPPORTED);
++}
++
++HANDLE
++OpenFileMappingW(DWORD, BOOL, LPCWSTR) {
++  return Fail<HANDLE>(nullptr, ERROR_NOT_SUPPORTED);
++}
++
++void *
++MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, SIZE_T) {
++  return Fail<void *>(nullptr, ERROR_NOT_SUPPORTED);
++}
++
++BOOL
++UnmapViewOfFile(const void *) {
++  return Fail(FALSE, ERROR_NOT_SUPPORTED);
++}
++
++// ---- text ----
++
++// the only way Mullion calls it: UTF-8, the whole string with its end, for its size (size 0) and then for the text
++int
++WideCharToMultiByte(UINT, DWORD, LPCWSTR wide, int, char *text, int size, LPCSTR, BOOL *) {
++  std::string converted = mullion::str::fromws(wide);
++  int needed = int(converted.size()) + 1;
++  if (!size)
++    return needed;
++  if (size < needed)
++    return Fail(0, 122 /* ERROR_INSUFFICIENT_BUFFER */);
++  memcpy(text, converted.c_str(), needed);
++  return needed;
++}
++
++// ---- modules ----
++
++HMODULE
++GetModuleHandleA(LPCSTR) {
++  return Fail<HMODULE>(nullptr, 126 /* ERROR_MOD_NOT_FOUND */);
++}
++
++HMODULE
++GetModuleHandleW(LPCWSTR) {
++  return Fail<HMODULE>(nullptr, 126 /* ERROR_MOD_NOT_FOUND */);
++}
++
++// "is this code's library kept loaded": a native build's is never unloaded
++BOOL
++GetModuleHandleExW(DWORD, LPCWSTR address, HMODULE *module) {
++  *module = const_cast<WCHAR *>(address);
++  return TRUE;
++}
++
++FARPROC
++GetProcAddress(HMODULE, LPCSTR) {
++  return Fail<FARPROC>(nullptr, 127 /* ERROR_PROC_NOT_FOUND */);
++}
++
++// ---- windows and monitors ----
++
++BOOL
++GetClientRect(HWND window, RECT *rect) {
++  uint32_t width = 1024, height = 1024;
++  if (HOST(window_size) && !HOST(window_size)(window, &width, &height))
++    return Fail(FALSE, 1400 /* ERROR_INVALID_WINDOW_HANDLE */);
++  *rect = {0, 0, LONG(width), LONG(height)};
++  return TRUE;
++}
++
++// where it is on the desktop is not asked: only its size is used
++BOOL
++GetWindowRect(HWND window, RECT *rect) {
++  return GetClientRect(window, rect);
++}
++
++HWND
++GetAncestor(HWND window, UINT) {
++  return window;
++}
++
++int
++MapWindowPoints(HWND, HWND, POINT *, UINT) {
++  return 0;
++}
++
++BOOL
++IsIconic(HWND window) {
++  return HOST(window_minimized) ? HOST(window_minimized)(window) : FALSE;
++}
++
++HWND
++GetDesktopWindow() {
++  return INVALID_HANDLE_VALUE;   // no window is it
++}
++
++LONG
++GetWindowLongW(HWND, int) {
++  return 0;
++}
++
++HMONITOR
++MonitorFromWindow(HWND window, DWORD) {
++  if (HOST(window_monitor))
++    return HOST(window_monitor)(window);
++  return HOST(monitor) ? HOST(monitor)(0) : nullptr;
++}
++
++// Mullion asks only for the point (0, 0), which is the primary monitor's
++HMONITOR
++MonitorFromPoint(POINT, DWORD) {
++  return HOST(monitor) ? HOST(monitor)(0) : nullptr;
++}
++
++int
++GetSystemMetrics(int index) {
++  if (index == SM_CMONITORS) {
++    int count = 0;
++    while (HOST(monitor) && HOST(monitor)(count))
++      count++;
++    return std::max(count, 1);
++  }
++  int32_t rect[4] = {0, 0, 1024, 1024};
++  if (HOST(monitor) && HOST(monitor_rect))
++    HOST(monitor_rect)(HOST(monitor)(0), rect);
++  return index == SM_CXSCREEN ? rect[2] - rect[0] : index == SM_CYSCREEN ? rect[3] - rect[1] : 0;
++}
++
++HANDLE
++SetThreadDpiAwarenessContext(HANDLE context) {
++  return context;
++}
++
++// 0: a window here has no thread Mullion could watch the messages of, so Alt+Enter stays the program's
++DWORD
++GetWindowThreadProcessId(HWND, DWORD *process) {
++  if (process)
++    *process = getpid();
++  return 0;
++}
++
++BOOL
++PostMessageW(HWND, UINT, WPARAM, LPARAM) {
++  return Fail(FALSE, ERROR_NOT_SUPPORTED);
++}
++
++HHOOK
++SetWindowsHookExW(int, LRESULT (*)(int, WPARAM, LPARAM), HINSTANCE, DWORD) {
++  return Fail<HHOOK>(nullptr, ERROR_NOT_SUPPORTED);
++}
++
++BOOL
++UnhookWindowsHookEx(HHOOK) {
++  return Fail(FALSE, ERROR_NOT_SUPPORTED);
++}
++
++LRESULT
++CallNextHookEx(HHOOK, int, WPARAM, LPARAM) {
++  return 0;
++}
++
++HWINEVENTHOOK
++SetWinEventHook(DWORD, DWORD, HMODULE, void (*)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD), DWORD, DWORD, DWORD) {
++  return Fail<HWINEVENTHOOK>(nullptr, ERROR_NOT_SUPPORTED);
++}
++
++BOOL
++UnhookWinEvent(HWINEVENTHOOK) {
++  return Fail(FALSE, ERROR_NOT_SUPPORTED);
++}
++
++// ---- drawing without Metal ----
++
++HDC
++GetDCEx(HWND, HANDLE, DWORD) {
++  return Fail<HDC>(nullptr, ERROR_NOT_SUPPORTED);
++}
++
++int
++ReleaseDC(HWND, HDC) {
++  return 0;
++}
++
++int
++SetStretchBltMode(HDC, int) {
++  return 0;
++}
++
++int
++StretchDIBits(HDC, int, int, int, int, int, int, int, int, const void *, const BITMAPINFO *, UINT, DWORD) {
++  return 0;
++}
++
++} // extern "C"
+diff --git a/src/util/util_string.cpp b/src/util/util_string.cpp
+index e6d2741..2f99c01 100644
+--- a/src/util/util_string.cpp
++++ b/src/util/util_string.cpp
+@@ -24,11 +24,11 @@ std::string fromws(const WCHAR *ws) {
+   return result;
+ }
+ 
+-std::wstring tows(const char *mbs) {
++std::basic_string<WCHAR> tows(const char *mbs) {
+   size_t srcLen = length(mbs);
+-  size_t dstLen = transcodeString<wchar_t>(nullptr, 0, mbs, srcLen);
++  size_t dstLen = transcodeString<WCHAR>(nullptr, 0, mbs, srcLen);
+ 
+-  std::wstring result;
++  std::basic_string<WCHAR> result;
+   result.resize(dstLen);
+ 
+   transcodeString(result.data(), dstLen, mbs, srcLen);
+diff --git a/src/util/util_string.hpp b/src/util/util_string.hpp
+index a430bdc..8aced46 100644
+--- a/src/util/util_string.hpp
++++ b/src/util/util_string.hpp
+@@ -18,6 +18,18 @@
+ #include <type_traits>
+ #include <utility>
+ #include "unknwn.h"
++#include <windows.h>
++
++#ifndef WIDE
++#define WIDE(text) L##text
++#endif
++
++namespace mullion {
++// a string of WCHARs, which WIDE("...") is a literal of: std::wstring on Windows. A native build's WCHAR has 16 bits
++// as Windows' has, and macOS's wchar_t 32
++using wide_string = std::basic_string<WCHAR>;
++using wide_string_view = std::basic_string_view<WCHAR>;
++} // namespace mullion
+ 
+ namespace mullion::str {
+ 
+@@ -299,7 +311,7 @@ std::string fromws(const WCHAR *ws);
+  * \param [in] mbs Null-terminated string
+  * \returns Wide string object
+  */
+-std::wstring tows(const char *mbs);
++std::basic_string<WCHAR> tows(const char *mbs);
+ 
+ #ifdef _WIN32
+ using path_string = std::wstring;
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index a0a4770..113e012 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3660,8 +3660,6 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
+-#ifndef MULLION_NATIVE
+-
+ typedef struct {
+   _Atomic(CFRunLoopRef) runloop_ref;
+   MTLSharedEventListener *shared_listener;
+@@ -3700,12 +3698,40 @@ shared_event_listener_release(shared_event_listener_t q) {
+ }
+ @end
+ 
++#ifndef MULLION_NATIVE
+ extern NTSTATUS NtSetEvent(void *handle, void *prev_state);
+ extern NTSTATUS NtDuplicateObject(
+     void *source_process, void *source, void *dest_process, void **dest, uint32_t access, uint32_t attributes,
+     uint32_t options
+ );
+ extern NTSTATUS NtClose(void *handle);
++#else
++// a native build's events are the program's, or Mullion's own (src/util/native/windows_functions.cpp)
++int SetEvent(void *event);
++int DuplicateHandle(
++    void *source_process, void *source, void *dest_process, void **dest, uint32_t access, int inherit, uint32_t options
++);
++int CloseHandle(void *handle);
++
++static NTSTATUS
++NtSetEvent(void *handle, void *prev_state) {
++  return SetEvent(handle) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS
++NtDuplicateObject(
++    void *source_process, void *source, void *dest_process, void **dest, uint32_t access, uint32_t attributes,
++    uint32_t options
++) {
++  return DuplicateHandle(source_process, source, dest_process, dest, access, 0, options) ? STATUS_SUCCESS
++                                                                                         : STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS
++NtClose(void *handle) {
++  return CloseHandle(handle) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++#endif
+ 
+ // a handle of a notification's own joins the listener's; false when there is no room for it
+ static bool
+@@ -3860,30 +3886,6 @@ _SharedEventListener_destroy(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
+-#else
+-static NTSTATUS
+-_MTLSharedEvent_setWin32EventAtValue(void *obj) {
+-  // nop
+-  return STATUS_SUCCESS;
+-}
+-
+-static NTSTATUS
+-_SharedEventListener_start(void *obj) {
+-  return STATUS_SUCCESS;
+-}
+-
+-static NTSTATUS
+-_SharedEventListener_create(void *obj) {
+-  return STATUS_SUCCESS;
+-}
+-
+-static NTSTATUS
+-_SharedEventListener_destroy(void *obj) {
+-  return STATUS_SUCCESS;
+-}
+-
+-#endif
+-
+ static NTSTATUS
+ CREATES(_MTLDevice_newFence)(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index cb2b536..2b0e6fd 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -421,6 +421,37 @@ wmt_flight_main(DWORD reason, BOOL exiting) {
+   }
+   }
+ }
++#else
++
++// a native build does not count its bridge's calls and keeps no flight record: a debugger works on it as on any program
++WINEMETAL_API void
++WMTDiagTimeCalls(void) {}
++
++WINEMETAL_API uint32_t
++WMTDiagTakeCalls(struct WMTDiagCall *calls, uint32_t capacity) {
++  return 0;
++}
++
++WINEMETAL_API void
++WMTDiagCallTotals(struct WMTDiagCall calls[WMTLegacyDiagCallCount]) {
++  memset(calls, 0, WMTLegacyDiagCallCount * sizeof(*calls));
++}
++
++WINEMETAL_API int64_t
++WMTDiagSemaphoreCount(void *semaphore) {
++  return -1;
++}
++
++WINEMETAL_API const void *
++WMTFlightSite(const char *format) {
++  return format;
++}
++
++WINEMETAL_API void
++WMTFlightRecord(const void *site, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {}
++
++WINEMETAL_API void
++WMTFlightDump(const char *reason) {}
+ #endif
+ 
+ WINEMETAL_API void

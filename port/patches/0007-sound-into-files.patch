@@ -1,0 +1,131 @@
+From 4289944f2bfe1d48a5c30a6f7f19163528fa1b10 Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Fri, 25 Dec 2026 05:04:15 +0100
+Subject: [PATCH] RT_AUDIO_FILE writes the sound into files instead of playing
+ it
+
+For tests, which then need no sound device and make no noise. macOS only.
+---
+ host/macos/audio.c | 81 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 81 insertions(+)
+
+diff --git a/host/macos/audio.c b/host/macos/audio.c
+index a347f1a..2474b7a 100644
+--- a/host/macos/audio.c
++++ b/host/macos/audio.c
+@@ -1,7 +1,13 @@
+ // host/audio.h on macOS: a stream is the default output AudioUnit with a render callback, a queue is an AudioQueue.
+ #include <AudioToolbox/AudioToolbox.h>
+ #include <TargetConditionals.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
+ #include "host/audio.h"
+ 
+ // The unit that plays to the device the user has chosen. iOS (which shares this file) names its one output RemoteIO.
+@@ -18,8 +24,69 @@ struct HostAudioStream {
+     HostAudioLayout layout;
+     HostAudioRender render;
+     void *context;
++    // with RT_AUDIO_FILE
++    FILE *file;
++    double rate;
++    pthread_t thread;
++    atomic_int running;
+ };
+ 
++// RT_AUDIO_FILE=PATH writes the sound into PATH-1.wav (the next stream's into PATH-2.wav and so on: 16 bits, stereo) instead
++// of playing it, at the speed at which a device would play it. For tests, which then need no device and make no noise.
++#define FILE_FRAMES 480
++
++static void file_header(HostAudioStream *stream) {
++    fflush(stream->file);
++    long size = ftell(stream->file);
++    uint32_t data = size > 44 ? (uint32_t)size - 44 : 0, riff = data + 36, format = 16;
++    uint32_t rate = (uint32_t)stream->rate, bytes_per_second = rate * 4;
++    uint16_t kind[] = {1, 2}, block[] = {4, 16};
++    rewind(stream->file);
++    fwrite("RIFF", 4, 1, stream->file), fwrite(&riff, 4, 1, stream->file), fwrite("WAVEfmt ", 8, 1, stream->file);
++    fwrite(&format, 4, 1, stream->file), fwrite(kind, 4, 1, stream->file), fwrite(&rate, 4, 1, stream->file);
++    fwrite(&bytes_per_second, 4, 1, stream->file), fwrite(block, 4, 1, stream->file);
++    fwrite("data", 4, 1, stream->file), fwrite(&data, 4, 1, stream->file);
++    fseek(stream->file, 0, SEEK_END);
++    fflush(stream->file);
++}
++
++static void *file_main(void *argument) {
++    HostAudioStream *stream = argument;
++    pthread_setname_np("audio file");
++    float samples[2 * FILE_FRAMES], left[FILE_FRAMES], right[FILE_FRAMES];
++    float *channels[2] = {samples, NULL};
++    if (stream->layout == HOST_AUDIO_PLANAR)
++        channels[0] = left, channels[1] = right;
++    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    for (uint64_t block = 1; stream->running; block++) {
++        stream->render(stream->context, channels, FILE_FRAMES);
++        int16_t out[2 * FILE_FRAMES];
++        for (int i = 0; i < 2 * FILE_FRAMES; i++) {
++            float value = channels[1] ? channels[i & 1][i / 2] : samples[i];
++            out[i] = (int16_t)((value > 1 ? 1 : value < -1 ? -1 : value) * 32767);
++        }
++        fwrite(out, sizeof out, 1, stream->file);
++        if (block % 10 == 0)
++            file_header(stream);   // so that the file is good when the program is stopped from outside
++        uint64_t next = start + (uint64_t)((double)(block * FILE_FRAMES) / stream->rate * 1e9);
++        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (next > now)
++            usleep((useconds_t)((next - now) / 1000));
++    }
++    file_header(stream);
++    return NULL;
++}
++
++static FILE *file_open(void) {
++    static atomic_int count;
++    char path[1024];
++    const char *prefix = getenv("RT_AUDIO_FILE");
++    if (!prefix || !*prefix)
++        return NULL;
++    snprintf(path, sizeof path, "%s-%d.wav", prefix, ++count);
++    return fopen(path, "w+b");
++}
++
+ static OSStatus render_callback(void *reference, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
+                                 UInt32 bus, UInt32 frames, AudioBufferList *buffers) {
+     (void)flags;
+@@ -53,6 +120,13 @@ static AudioStreamBasicDescription stereo_float(double rate, HostAudioLayout lay
+ }
+ 
+ HostAudioStream *host_audio_stream_open(double rate, HostAudioLayout layout, HostAudioRender render, void *context) {
++    FILE *file = file_open();
++    if (file) {
++        HostAudioStream *stream = calloc(1, sizeof *stream);
++        *stream = (HostAudioStream){.layout = layout, .render = render, .context = context, .file = file, .rate = rate};
++        file_header(stream);
++        return stream;
++    }
+     AudioComponentDescription description = {kAudioUnitType_Output, OUTPUT_UNIT, kAudioUnitManufacturer_Apple, 0, 0};
+     AudioComponent component = AudioComponentFindNext(NULL, &description);
+     AudioComponentInstance unit;
+@@ -77,10 +151,17 @@ HostAudioStream *host_audio_stream_open(double rate, HostAudioLayout layout, Hos
+ }
+ 
+ int host_audio_stream_start(HostAudioStream *stream) {
++    if (stream->file)
++        return atomic_exchange(&stream->running, 1) || !pthread_create(&stream->thread, NULL, file_main, stream);
+     return AudioOutputUnitStart(stream->unit) == noErr;
+ }
+ 
+ void host_audio_stream_stop(HostAudioStream *stream) {
++    if (stream->file) {
++        if (atomic_exchange(&stream->running, 0))
++            pthread_join(stream->thread, NULL);
++        return;
++    }
+     AudioOutputUnitStop(stream->unit);
+ }
+ 

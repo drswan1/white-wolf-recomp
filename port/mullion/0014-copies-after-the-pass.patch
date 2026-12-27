@@ -1,0 +1,381 @@
+From 86ac2300a4f553ba14d673d272bb83b9a96ed3ca Mon Sep 17 00:00:00 2001
+From: witcher3-recomp <port@localhost>
+Date: Sat, 26 Dec 2026 23:05:00 +0100
+Subject: [PATCH] Copies of constants between draws wait for the end of the
+ render pass
+
+The Witcher 3's interface copies new constants from an upload heap into a buffer before every draw, up to 150 times a frame.
+Each copy ended the render pass. Now the draws after such a copy read the upload heap, and the copies run in one pass
+after the render pass. Only a copy over all of a small buffer that no draw can read in another way than through a root
+constant buffer view is put off. Every other copy ends the pass as before.
+
+MULLION_D3D12_POSTPONE_COPIES=0 turns it off. The test is tools/optimize/open_pass.py.
+The patch touches nothing in src/airconv, so converted shaders stay valid.
+---
+ src/d3d12/d3d12_buffer.cpp            |   2 +
+ src/d3d12/d3d12_command_allocator.hpp |  39 +++++++++
+ src/d3d12/d3d12_command_list.cpp      | 115 +++++++++++++++++++++++++-
+ src/d3d12/d3d12_descriptor_heap.cpp   |   6 ++
+ src/d3d12/d3d12_device.hpp            |  27 ++++++
+ src/mullion/mullion_buffer.hpp        |   6 ++
+ 6 files changed, 193 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index f28bf70..58bc239 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -197,6 +197,7 @@ public:
+ 
+     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
+     BufferSlice Slice;
++    buffer->current()->described.store(true, std::memory_order_relaxed);
+ 
+     if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN || ViewDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) {
+       UINT Stride = (ViewDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : ViewDesc.Buffer.StructureByteStride;
+@@ -247,6 +248,7 @@ public:
+ 
+     auto [Heap, Index] = GetShaderVisibleDescriptorHeap(device_, Descriptor);
+     BufferSlice Slice;
++    buffer->current()->described.store(true, std::memory_order_relaxed);
+ 
+     if (ViewDesc.Format == DXGI_FORMAT_UNKNOWN || ViewDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) {
+       UINT Stride = (ViewDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : ViewDesc.Buffer.StructureByteStride;
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 031fc76..9973c2e 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -230,6 +230,17 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
+   EncoderData *encoder_current;
+   // the open render pass that a Settle follows once it ends (SettleAround)
+   EncoderData *settle_after_ = nullptr;
++  // copies out of upload heaps that wait for the open render pass to end, one for each buffer they write: the draws
++  // after them in the pass read the upload heap instead (MTLD3D12GraphicsCommandList's Postpone)
++  struct PostponedCopy {
++    obj_handle_t src, dst;
++    uint64_t src_offset, length;
++    // the GPU addresses of what it reads and of what it writes
++    uint64_t from, to;
++  };
++  std::vector<PostponedCopy> postponed_;
++  // the render pass they wait for. a pass that ends while it is set aside goes before it (PreCopy, SetPredication)
++  const EncoderData *postponed_for_ = nullptr;
+   size_t encoder_count_;
+ public:
+   // the recording list's open events, which the passes it begins carry
+@@ -382,6 +393,33 @@ public:
+     encoder_count_++;
+     if (std::exchange(settle_after_, nullptr) == encoder_current)
+       Link(EncoderType::Settle);
++    const bool awaited = !postponed_.empty() && encoder_current == postponed_for_;
++    encoder_current = nullptr;
++    if (awaited)
++      CopyPostponed();
++  }
++
++  // the copies that waited for the render pass that just ended, in a pass after it
++  void
++  CopyPostponed() {
++    auto pass = AllocatePass<BlitEncoderData>();
++    pass->type = EncoderType::Blit;
++    pass->cmd_head.type = WMTBlitCommandNop;
++    pass->cmd_head.next.set(0);
++    pass->cmd_tail = (wmtcmd_base *)&pass->cmd_head;
++    for (auto &copy : postponed_) {
++      auto &cmd = EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
++      cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
++      cmd.src = copy.src;
++      cmd.dst = copy.dst;
++      cmd.src_offset = copy.src_offset;
++      cmd.dst_offset = 0;
++      cmd.copy_length = copy.length;
++    }
++    postponed_.clear();
++    encoder_last->next = pass;
++    encoder_last = pass;
++    encoder_count_++;
+     encoder_current = nullptr;
+   }
+ 
+@@ -406,6 +444,7 @@ public:
+     encoder_last->overlap = PassOverlap::Independent;
+     large_icbs_.clear();
+     settle_after_ = nullptr;
++    postponed_.clear();
+     so_scratch_size_ = 0;
+     event = nullptr;
+     return S_OK;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index aecbee1..4a8cc87 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -257,6 +257,16 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   UploadedRootArguments
+   UploadRootArguments(MTLD3D12RootSignature *rootsig, const uint64_t *staging, UploadedRootArguments &uploaded) {
+     if (!uploaded.buffer || allocator_->records_) {
++      uint64_t redirected[MTLD3D12RootSignature::kMaxUploadQwords];
++      if (staging == rootarg_graphics_staging_ && !allocator_->postponed_.empty()) {
++        std::copy_n(staging, rootsig->UploadQwords, redirected);
++        for (uint32_t i = 0; i < rootsig->ParameterSlots; i++)
++          if (rootsig->SlotTypes[i] == D3D12_ROOT_PARAMETER_TYPE_CBV)
++            if (auto &address = redirected[rootsig->SlotQwordOffsets[i]]; auto copy = Postponed(address))
++              address += copy->from - copy->to;
++        staging = redirected;
++        redirected_pass_ = allocator_->encoder_current;
++      }
+       uploaded.offset = EncodeRootArgument(rootsig, staging);
+       uploaded.buffer = obj_handle_t(allocator_->gpu_heap_buffer_);
+     }
+@@ -453,6 +463,9 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   std::unordered_map<ID3D12Resource *, Named> named_;
+   // ResourceBarrier calls so far, and how many there had been when the open render pass began
+   uint64_t barrier_serial_ = 0, render_serial_ = 0;
++  // the pass whose draws' root arguments were last uploaded with an upload heap's addresses in them (Postpone): a
++  // pass after it uploads them again
++  const EncoderData *redirected_pass_ = nullptr;
+   // the blit pass before the render pass hoisted_for_ that copies hoisted out of it run in
+   BlitEncoderData *hoisted_ = nullptr;
+   const EncoderData *hoisted_for_ = nullptr;
+@@ -924,6 +937,7 @@ public:
+     rootsig_graphics_ = nullptr;
+     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
+     rootarg_graphics_uploaded_ = {};
++    redirected_pass_ = nullptr;
+ 
+     rootsig_compute_ = nullptr;
+     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
+@@ -1059,7 +1073,7 @@ public:
+     // the next list of the call follows this one's last pass as a pass of this list would (Overlap), or a pass that
+     // encodes nothing orders it after all before
+     auto last = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
+-    if (!plain_pass_ || last != plain_pass_ || order_serial_ != plain_serial_) {
++    if (!plain_pass_ || last != plain_pass_ || order_serial_ != plain_serial_ || !allocator_->postponed_.empty()) {
+       allocator_->InvalidateCurrentPass();
+       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Null;
+     }
+@@ -1369,6 +1383,12 @@ public:
+     TakeSpecialized(IndirectRootArguments);
+     if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
+       return DrawCallStatus::Invalid;
++    if (!allocator_->postponed_.empty() && (SkipResourceBinding || NeedsPostponed()))
++      RunPostponed();
++    if (redirected_pass_ && redirected_pass_ != allocator_->encoder_current) {
++      redirected_pass_ = nullptr;
++      RootArgumentsChanged(DirtyState::GraphicsRootArguments);
++    }
+     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
+     // in has them for this range and nothing has written depth since
+     bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && dsv.Texture &&
+@@ -2779,6 +2799,91 @@ public:
+     }
+   };
+ 
++  // a copy of an upload heap's bytes over all of a small buffer, while a render pass is open whose draws may have read
++  // the buffer. titles fill a ring of constant buffers so, with one copy before each draw (The Witcher 3's interface:
++  // 50 a frame, on top of a finished picture), and a pass that ends for a copy stores all its attachments, and the
++  // next loads them. so the copy waits for the pass's end (MTLD3D12CommandAllocator's postponed_), and the draws after
++  // it in the pass read the upload heap, which the application leaves as it is until the list has run. that can be
++  // told only of a draw that names the buffer by address, in a root constant buffer view (UploadRootArguments): one
++  // that names it otherwise ends the pass first (NeedsPostponed), and so does the copy itself if the buffer ever had a
++  // descriptor, which a draw may read through a table, or shares its memory with another.
++  // MULLION_D3D12_POSTPONE_COPIES=0: such a copy ends the pass
++  bool
++  Postpone(ID3D12Resource *pDst, UINT64 DstOffset, ID3D12Resource *pSrc, UINT64 SrcOffset, UINT64 ByteCount) {
++    static const bool on = env::getEnvVar("MULLION_D3D12_POSTPONE_COPIES") != "0";
++    // each draw looks through all that wait
++    constexpr size_t kMost = 64;
++    auto render = allocator_->encoder_current;
++    auto &waiting = allocator_->postponed_;
++    if (!on || !render || render->type != EncoderType::Render || render != targets_pass_ || predication_region_ ||
++        DstOffset || !ByteCount || waiting.size() >= kMost || LeftBefore(pDst, 0, D3D12_RESOURCE_STATE_COPY_DEST))
++      return false;
++    D3D12_HEAP_PROPERTIES from{}, to{};
++    D3D12_RESOURCE_DESC desc;
++    pDst->GetDesc(&desc);
++    if (desc.Width != ByteCount || ByteCount > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16 ||
++        FAILED(pSrc->GetHeapProperties(&from, nullptr)) || from.Type != D3D12_HEAP_TYPE_UPLOAD ||
++        FAILED(pDst->GetHeapProperties(&to, nullptr)) || to.Type != D3D12_HEAP_TYPE_DEFAULT)
++      return false;
++    auto src = static_cast<MTLD3D12Resource *>(pSrc)->buffer->current(),
++         dst = static_cast<MTLD3D12Resource *>(pDst)->buffer->current();
++    const uint64_t address = src->gpuAddress() + SrcOffset, target = dst->gpuAddress();
++    uint64_t offset = 0, end = 0;
++    BufferAliases others;
++    if (address % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT || dst->described.load(std::memory_order_relaxed) ||
++        device_->Described(target, ByteCount) || device_->LookupBufferByVA(target, &offset, others, &end) != dst ||
++        offset || !others.empty() || end - target < ByteCount)
++      return false;
++    std::erase_if(waiting, [&](auto &copy) { return copy.to == target; });
++    waiting.push_back({src->buffer(), dst->buffer(), SrcOffset, ByteCount, address, target});
++    allocator_->postponed_for_ = render;
++    RootArgumentsChanged(DirtyState::GraphicsRootArguments);
++    return true;
++  }
++
++  // the copy that waits for the pass's end and writes what is at `address`
++  const MTLD3D12CommandAllocatorImpl::PostponedCopy *
++  Postponed(uint64_t address) {
++    for (auto &copy : allocator_->postponed_)
++      if (address - copy.to < copy.length)
++        return &copy;
++    return nullptr;
++  }
++
++  // whether the next draw reads or writes what a waiting copy writes other than through a root constant buffer view
++  bool
++  NeedsPostponed() {
++    auto within = [&](uint64_t begin, uint64_t length) {
++      return length && std::ranges::any_of(allocator_->postponed_, [&](auto &copy) {
++        return begin < copy.to + copy.length && copy.to < begin + length;
++      });
++    };
++    if (rootsig_graphics_)
++      for (uint32_t i = 0; i < rootsig_graphics_->ParameterSlots; i++) {
++        const auto type = rootsig_graphics_->SlotTypes[i];
++        // how much is read from there on is not known. what lies before it is not read
++        if (type == D3D12_ROOT_PARAMETER_TYPE_UAV || type == D3D12_ROOT_PARAMETER_TYPE_SRV)
++          if (auto address = rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[i]]; within(address, 1))
++            return true;
++      }
++    for (auto mask = pso_graphics_->slot_mask; mask; mask &= mask - 1) {
++      auto &view = vertex_buffers_[__builtin_ctz(mask)];
++      if (within(view.BufferLocation, view.SizeInBytes))
++        return true;
++    }
++    for (auto &view : so_views_)
++      if (within(view.BufferLocation, view.SizeInBytes) || within(view.BufferFilledSizeLocation, sizeof(UINT64)))
++        return true;
++    return index_buffer && within(index_view_.BufferLocation, index_view_.SizeInBytes);
++  }
++
++  // ends the open pass if copies wait for its end
++  void
++  RunPostponed() {
++    if (!allocator_->postponed_.empty())
++      allocator_->InvalidateCurrentPass();
++  }
++
+   bool
+   PreCopy(
+       Hoisted &hoisted, ID3D12Resource *pDst, UINT DstSubresource, ID3D12Resource *pSrc, UINT SrcSubresource
+@@ -2818,7 +2923,7 @@ public:
+     if (RejectInRenderPass())
+       return;
+     PredicatedPasses predicated(this);
+-    if (!pDstBuffer || !pSrcBuffer)
++    if (!pDstBuffer || !pSrcBuffer || Postpone(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, ByteCount))
+       return;
+     Hoisted hoisted{this};
+     if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
+@@ -3659,6 +3764,9 @@ public:
+       scope = pixel_only ? Scope::Pixels : Scope::All;
+     }
+     WriteMarkers();
++    // the memory a waiting copy writes may be another resource's from here on
++    if (scope == Scope::Aliasing)
++      RunPostponed();
+     if (scope != Scope::None)
+       OrderingPoint(scope >= Scope::All);
+     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
+@@ -4764,6 +4872,7 @@ public:
+ 
+   // the region's work follows the predicate as it is when the region starts
+   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
++    RunPostponed();
+     OrderingPoint();
+     EndPredication();
+     if (!pBuffer)
+@@ -4844,6 +4953,8 @@ public:
+   ) {
+     if (Bundled() && Record([=, sig = Com<ID3D12CommandSignature>(pCommandSignature), args = Com<ID3D12Resource>(pArgBuffer), count = Com<ID3D12Resource>(pCountBuffer)](auto *l) { l->ExecuteIndirect(sig.ptr(), MaxCommandCount, args.ptr(), ArgBufferOffset, count.ptr(), CountBufferOffset); }))
+       return;
++    // its commands may come from a buffer whose copy waits for the pass's end, and name others
++    RunPostponed();
+     auto sig = static_cast<MTLD3D12CommandSignature *>(pCommandSignature);
+     auto arg_buffer = static_cast<MTLD3D12Resource *>(pArgBuffer);
+     if (!arg_buffer || !arg_buffer->buffer)
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index c25b8fb..e203ab9 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -285,6 +285,8 @@ public:
+     cpu_storage.type = ShaderVisibleDescriptorType::ConstantBuffer;
+     cpu_storage.ConstantBuffer.address = VA;
+     cpu_storage.ConstantBuffer.size = SizeInBytes;
++    if (buffer_)
++      device_->Describe(VA, SizeInBytes);
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ConstantBuffer.address = VA && SizeInBytes ? VA : device_->GetNullBuffer();
+@@ -525,6 +527,10 @@ public:
+     if (!Holds(From, CopyCount) || !pHeapTo->Holds(DescriptorTo, CopyCount))
+       return;
+     memcpy(&pHeapTo->descriptors_[DescriptorTo], &descriptors_[From], CopyCount * sizeof(descriptors_[0]));
++    if (pHeapTo->buffer_)
++      for (auto &copied : descriptors_.subspan(From, CopyCount))
++        if (copied.type == ShaderVisibleDescriptorType::ConstantBuffer)
++          device_->Describe(copied.ConstantBuffer.address, copied.ConstantBuffer.size);
+     memcpy(
+         &pHeapTo->mapped_argument_buffer_[DescriptorTo], &mapped_argument_buffer_[From],
+         CopyCount * sizeof(mapped_argument_buffer_[0])
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 894ab18..617b56a 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -874,6 +874,33 @@ public:
+   virtual WMT::Device GetMTLDevice() = 0;
+   replay::Recorder *recorder = nullptr;
+   UINT64 max_buffer_length = 0;
++  // the 64 KB pieces of the GPU's addresses that a constant buffer descriptor in a heap shaders read has ever named, a
++  // bit each: a draw may read what is there through a table, which its command list cannot tell (Postpone). titles
++  // make such a descriptor of every buffer in a heap of their own, which says nothing until it is copied. pieces 64 GB
++  // apart share a bit, so one may count as described that is not, and never the other way round
++  std::array<std::atomic<uint64_t>, 1 << 14> described_pieces{};
++  template <typename Piece>
++  static void
++  EachPiece(uint64_t address, uint64_t size, Piece &&piece) {
++    if (address && size)
++      for (uint64_t at = address >> 16, last = (address + size - 1) >> 16; at <= last; at++)
++        piece(at / 64 % (1 << 14), 1ull << at % 64);
++  }
++  void
++  Describe(uint64_t address, uint64_t size) {
++    EachPiece(address, size, [&](size_t word, uint64_t bit) {
++      if (!(described_pieces[word].load(std::memory_order_relaxed) & bit))
++        described_pieces[word].fetch_or(bit, std::memory_order_relaxed);
++    });
++  }
++  bool
++  Described(uint64_t address, uint64_t size) const {
++    bool found = false;
++    EachPiece(address, size, [&](size_t word, uint64_t bit) {
++      found |= (described_pieces[word].load(std::memory_order_relaxed) & bit) != 0;
++    });
++    return found;
++  }
+   HRESULT ValidateResourceDescs(
+       const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_CLEAR_VALUE *clear
+   ) const;
+diff --git a/src/mullion/mullion_buffer.hpp b/src/mullion/mullion_buffer.hpp
+index 4f5522a..c73f783 100644
+--- a/src/mullion/mullion_buffer.hpp
++++ b/src/mullion/mullion_buffer.hpp
+@@ -18,6 +18,8 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++
+ #include "Metal.hpp"
+ #include "mullion_deptrack.hpp"
+ #include "mullion_residency.hpp"
+@@ -98,6 +100,10 @@ class BufferAllocation final : public Allocation {
+   friend class DynamicBuffer;
+ 
+ public:
++  // a shader resource or unordered access descriptor of some of it was written, so a draw may read it through a table,
++  // which its Direct3D 12 command list cannot tell (MTLD3D12GraphicsCommandList's Postpone). what constant buffer
++  // descriptors name is in MTLD3D12Device's described_pieces
++  std::atomic<bool> described = false;
+ 
+   WMT::Buffer
+   buffer() const {
