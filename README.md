@@ -20,7 +20,8 @@ The White Wolf Launcher takes the Windows version of The Witcher 3: Wild Hunt th
 
 ## What you need
 - A Mac with Apple silicon, macOS 27 and Xcode 27
-- **GOG's version 5.0.0.1145604 of the game, installed.** No other version works, and neither does another shop's: the launcher checks and tells you.
+- **GOG's version 5.02 of the game, installed** (the program file `witcher3.exe` calls itself 5.0.0.1145604). No other version works, and neither does another shop's: the launcher checks and tells you.
+- **Automatic updates switched off** for the game in GOG Galaxy. The launcher has to be adapted to each new version, and the finished app goes on reading pictures and sounds from the installed game.
 - 40 GB of free space to begin with. The result takes about 3 GB, and the game's own folder has to stay where it is.
 
 ## How to use it
